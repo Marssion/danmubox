@@ -1,0 +1,1059 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Download,
+  FileUp,
+  Pause,
+  Play,
+  RotateCcw,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  DanmuInspectionPayload,
+  ParsedDanmuItem,
+} from '../types/danmu';
+import {
+  convertToAss,
+  formatSeconds,
+  getDanmuModeLabel,
+  IPTV_DANMU_RAW_FORMAT,
+  parseDanmuText,
+  sanitizeFileName,
+  serializeToArtplayerJson,
+  serializeToBiliXml,
+  serializeToDdplayJson,
+  serializeToDplayerJson,
+  serializeToIptvRawV1,
+  triggerBrowserDownload,
+} from '../lib/danmuFormats';
+
+interface InspectorViewProps {
+  payload: DanmuInspectionPayload | null;
+  settings: AppSettings;
+  onLoadLocalPayload: (payload: DanmuInspectionPayload) => void;
+  onSendToCleaner?: (payload: DanmuInspectionPayload) => void;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+type ExportTarget =
+  | 'iptv-raw-v1'
+  | 'xml'
+  | 'json'
+  | 'ass'
+  | 'dplayer.json'
+  | 'artplayer.json';
+
+interface ScheduledDanmu {
+  item: ParsedDanmuItem;
+  key: string;
+  renderMode: 'scroll' | 'top' | 'bottom';
+  lane: number;
+  startTime: number;
+  endTime: number;
+  duration: number;
+  width: number;
+  speed: number; // px / s for scroll
+  renderColor: string;
+}
+
+const IPTV_TRACK_COUNT = 3;
+const FULL_TRACK_COUNT = 8;
+const STAGE_FONT_PX = 14;
+const STAGE_TRACK_GAP_PX = 28;
+const STAGE_FONT_CSS = `500 ${STAGE_FONT_PX}px "DM Sans", "PingFang SC", "Microsoft YaHei", sans-serif`;
+
+let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
+function measureDanmuWidth(text: string): number {
+  if (typeof document !== 'undefined') {
+    if (!cachedMeasureCtx) {
+      const canvas = document.createElement('canvas');
+      cachedMeasureCtx = canvas.getContext('2d');
+    }
+    if (cachedMeasureCtx) {
+      cachedMeasureCtx.font = STAGE_FONT_CSS;
+      return Math.ceil(cachedMeasureCtx.measureText(text).width);
+    }
+  }
+  // Fallback width estimation if canvas unavailable
+  let w = 0;
+  for (const ch of text) {
+    w += ch.charCodeAt(0) > 127 ? STAGE_FONT_PX : STAGE_FONT_PX * 0.58;
+  }
+  return Math.ceil(w);
+}
+
+function pickInitialExportTarget(fmt: AppSettings['defaultFormat']): ExportTarget {
+  if (
+    fmt === 'iptv-raw-v1' ||
+    fmt === 'xml' ||
+    fmt === 'json' ||
+    fmt === 'ass' ||
+    fmt === 'dplayer.json' ||
+    fmt === 'artplayer.json'
+  ) {
+    return fmt;
+  }
+  return 'iptv-raw-v1';
+}
+
+export const InspectorView: React.FC<InspectorViewProps> = ({
+  payload,
+  settings,
+  onLoadLocalPayload,
+  onSendToCleaner,
+  onNotify,
+}) => {
+  const [filterQuery, setFilterQuery] = useState('');
+  const [modeFilter, setModeFilter] = useState<'all' | 'scroll' | 'top' | 'bottom'>('all');
+  const [exportTarget, setExportTarget] = useState<ExportTarget>(() =>
+    pickInitialExportTarget(settings.defaultFormat)
+  );
+  const [exportFilteredOnly, setExportFilteredOnly] = useState(false);
+  const [iptvRenderMode, setIptvRenderMode] = useState<boolean>(
+    () => Boolean(payload?.iptvMeta) || payload?.rawFormat === 'iptv-raw-v1'
+  );
+  const [dropOnOverflow, setDropOnOverflow] = useState<boolean>(true);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  // Stage simulator state
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<1 | 2 | 4>(1);
+  const [stageWidth, setStageWidth] = useState(560);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const items = payload?.items || [];
+
+  // Track real pixel width of the 16:9 stage so scroll velocity & tail-gap physics are exact
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = el.clientWidth;
+      if (w > 0) setStageWidth(w);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [items.length]);
+
+  const maxDuration = useMemo(() => {
+    if (payload?.videoDuration && payload.videoDuration > 0) {
+      return payload.videoDuration;
+    }
+    if (items.length === 0) return 0;
+    const lastTime = items.reduce((max, it) => (it.time > max ? it.time : max), 0);
+    return Math.max(10, Math.ceil(lastTime + 10));
+  }, [payload, items]);
+
+  const firstItemTime = useMemo(() => {
+    if (items.length === 0) return 0;
+    return items[0].time;
+  }, [items]);
+
+  // Reset stage & auto-seek slightly past first danmaku so tracks are immediately active
+  useEffect(() => {
+    setIsPlaying(false);
+    setImportError(null);
+    if (payload && payload.items.length > 0) {
+      const startAt = Math.min(
+        Math.max(0, payload.items[0].time + 1.5),
+        Math.max(
+          10,
+          payload.videoDuration ||
+            payload.items[payload.items.length - 1].time + 10
+        )
+      );
+      setCurrentTime(startAt);
+      setIptvRenderMode(
+        Boolean(payload.iptvMeta) || payload.rawFormat === 'iptv-raw-v1'
+      );
+    } else {
+      setCurrentTime(0);
+    }
+  }, [payload]);
+
+  // Smooth 60fps requestAnimationFrame playback timer
+  useEffect(() => {
+    if (!isPlaying || maxDuration <= 0) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000) * playbackRate;
+      lastTs = now;
+      setCurrentTime((prev) => {
+        const next = prev + dt;
+        if (next >= maxDuration) {
+          setIsPlaying(false);
+          return maxDuration;
+        }
+        return next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, maxDuration, playbackRate]);
+
+  const filteredItems = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (!iptvRenderMode) {
+        if (
+          modeFilter === 'scroll' &&
+          item.mode !== 1 &&
+          item.mode !== 2 &&
+          item.mode !== 3
+        ) {
+          return false;
+        }
+        if (modeFilter === 'top' && item.mode !== 5) return false;
+        if (modeFilter === 'bottom' && item.mode !== 4) return false;
+      }
+      if (
+        q &&
+        !item.text.toLowerCase().includes(q) &&
+        !item.uid.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [items, filterQuery, modeFilter, iptvRenderMode]);
+
+  /**
+   * Real-world top-down continuous collision-free track scheduler (matching Bilibili / Tencent / IPTV engines):
+   * - IPTV v1 mode: strictly 3 top tracks (lanes 0, 1, 2), all-white scrolling, fixed font size, reading only p[1].
+   * - Standard mode: 8 scroll tracks + top/bottom fixed tracks, honoring original mode & color.
+   * - Every track packs comments head-to-tail continuously without overlap (tail enters + catch-up safety check).
+   */
+  const { scheduled, droppedCount, trackCount } = useMemo(() => {
+    const lanes = iptvRenderMode ? IPTV_TRACK_COUNT : FULL_TRACK_COUNT;
+    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
+    const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
+    const safeStageW = Math.max(320, stageWidth);
+
+    const scrollTracks: Array<{
+      startTime: number;
+      endTime: number;
+      width: number;
+      speed: number;
+    } | null> = new Array(lanes).fill(null);
+    const topTrackEnds: number[] = new Array(lanes).fill(-9999);
+    const bottomTrackEnds: number[] = new Array(4).fill(-9999);
+
+    const out: ScheduledDanmu[] = [];
+    let dropped = 0;
+
+    for (let i = 0; i < filteredItems.length; i++) {
+      const item = filteredItems[i];
+      const renderMode: 'scroll' | 'top' | 'bottom' = iptvRenderMode
+        ? 'scroll'
+        : item.mode === 5
+          ? 'top'
+          : item.mode === 4
+            ? 'bottom'
+            : 'scroll';
+
+      const renderColor = iptvRenderMode ? '#FFFFFF' : item.colorHex || '#FFFFFF';
+
+      if (renderMode === 'top') {
+        let chosen = -1;
+        for (let l = 0; l < topTrackEnds.length; l++) {
+          if (topTrackEnds[l] <= item.time) {
+            chosen = l;
+            break;
+          }
+        }
+        if (chosen === -1) {
+          if (dropOnOverflow) {
+            dropped++;
+            continue;
+          }
+          chosen = 0;
+          for (let l = 1; l < topTrackEnds.length; l++) {
+            if (topTrackEnds[l] < topTrackEnds[chosen]) chosen = l;
+          }
+        }
+        topTrackEnds[chosen] = item.time + staticDur;
+        out.push({
+          item,
+          key: `${item.id}-${i}`,
+          renderMode: 'top',
+          lane: chosen,
+          startTime: item.time,
+          endTime: item.time + staticDur,
+          duration: staticDur,
+          width: 0,
+          speed: 0,
+          renderColor,
+        });
+        continue;
+      }
+
+      if (renderMode === 'bottom') {
+        let chosen = -1;
+        for (let l = 0; l < bottomTrackEnds.length; l++) {
+          if (bottomTrackEnds[l] <= item.time) {
+            chosen = l;
+            break;
+          }
+        }
+        if (chosen === -1) {
+          if (dropOnOverflow) {
+            dropped++;
+            continue;
+          }
+          chosen = 0;
+          for (let l = 1; l < bottomTrackEnds.length; l++) {
+            if (bottomTrackEnds[l] < bottomTrackEnds[chosen]) chosen = l;
+          }
+        }
+        bottomTrackEnds[chosen] = item.time + staticDur;
+        out.push({
+          item,
+          key: `${item.id}-${i}`,
+          renderMode: 'bottom',
+          lane: chosen,
+          startTime: item.time,
+          endTime: item.time + staticDur,
+          duration: staticDur,
+          width: 0,
+          speed: 0,
+          renderColor,
+        });
+        continue;
+      }
+
+      // Rolling danmaku: exact physical pixel width + velocity
+      const width = measureDanmuWidth(item.text);
+      const speed = (safeStageW + width) / scrollDur;
+      const headToLeftEdgeTime = safeStageW / speed;
+
+      let chosen = -1;
+      for (let l = 0; l < lanes; l++) {
+        const prev = scrollTracks[l];
+        if (!prev) {
+          chosen = l;
+          break;
+        }
+        const elapsed = item.time - prev.startTime;
+        // 1. Previous comment's right tail has cleared the right edge by STAGE_TRACK_GAP_PX
+        const prevTailX = safeStageW + prev.width - prev.speed * elapsed;
+        const tailCleared = prevTailX <= safeStageW - STAGE_TRACK_GAP_PX;
+        // 2. New comment's left head won't overtake previous comment's right tail before prev leaves screen
+        const noCatchUp = item.time + headToLeftEdgeTime >= prev.endTime;
+
+        if (tailCleared && noCatchUp) {
+          chosen = l;
+          break;
+        }
+      }
+
+      if (chosen === -1) {
+        if (dropOnOverflow) {
+          dropped++;
+          continue;
+        }
+        // Fallback: pick track whose previous tail is furthest to the left (least overlap)
+        let bestLane = 0;
+        let minTailX = Infinity;
+        for (let l = 0; l < lanes; l++) {
+          const prev = scrollTracks[l]!;
+          const tailX =
+            safeStageW + prev.width - prev.speed * (item.time - prev.startTime);
+          if (tailX < minTailX) {
+            minTailX = tailX;
+            bestLane = l;
+          }
+        }
+        chosen = bestLane;
+      }
+
+      scrollTracks[chosen] = {
+        startTime: item.time,
+        endTime: item.time + scrollDur,
+        width,
+        speed,
+      };
+
+      out.push({
+        item,
+        key: `${item.id}-${i}`,
+        renderMode: 'scroll',
+        lane: chosen,
+        startTime: item.time,
+        endTime: item.time + scrollDur,
+        duration: scrollDur,
+        width,
+        speed,
+        renderColor,
+      });
+    }
+
+    return { scheduled: out, droppedCount: dropped, trackCount: lanes };
+  }, [filteredItems, iptvRenderMode, dropOnOverflow, stageWidth, settings.assConfig]);
+
+  // Density histogram (60 buckets)
+  const densityBuckets = useMemo(() => {
+    const bucketCount = 60;
+    const buckets = new Array<number>(bucketCount).fill(0);
+    if (items.length === 0 || maxDuration <= 0) return { buckets, peak: 1 };
+    for (const item of items) {
+      const idx = Math.min(
+        bucketCount - 1,
+        Math.max(0, Math.floor((item.time / maxDuration) * bucketCount))
+      );
+      buckets[idx]++;
+    }
+    const peak = Math.max(1, ...buckets);
+    return { buckets, peak };
+  }, [items, maxDuration]);
+
+  // Active scheduled comments visible at currentTime (O(log N) binary search, zero arbitrary cap)
+  const activeStageComments = useMemo(() => {
+    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
+    const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
+    const maxWindow = Math.max(scrollDur, staticDur);
+    const minStartTime = currentTime - maxWindow;
+
+    let lo = 0;
+    let hi = scheduled.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (scheduled[mid].startTime < minStartTime) lo = mid + 1;
+      else hi = mid;
+    }
+
+    const active: Array<ScheduledDanmu & { x: number }> = [];
+    for (let i = lo; i < scheduled.length; i++) {
+      const entry = scheduled[i];
+      if (entry.startTime > currentTime) break;
+      if (currentTime <= entry.endTime) {
+        const elapsed = currentTime - entry.startTime;
+        const x =
+          entry.renderMode === 'scroll'
+            ? stageWidth - entry.speed * elapsed
+            : 0;
+        active.push({ ...entry, x });
+      }
+    }
+    return active;
+  }, [scheduled, currentTime, stageWidth, settings.assConfig]);
+
+  const handleTogglePlay = () => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      return;
+    }
+    if (currentTime >= maxDuration - 0.2) {
+      setCurrentTime(Math.max(0, firstItemTime));
+    } else if (
+      filteredItems.length > 0 &&
+      currentTime + 1 < filteredItems[0].time
+    ) {
+      setCurrentTime(Math.max(0, filteredItems[0].time));
+    }
+    setIsPlaying(true);
+  };
+
+  const handleOpenLocalFile = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setImportError(null);
+    const text = await file.text();
+    const parsed = parseDanmuText(text);
+
+    if (parsed.validationError) {
+      setImportError(parsed.validationError);
+      onNotify(parsed.validationError, 'error');
+      return;
+    }
+
+    if (parsed.items.length === 0) {
+      const msg =
+        '未能从该文件中解析出有效弹幕（支持 iptv-danmu-raw/v1、danuni.json、B站 XML 与弹弹play JSON）';
+      setImportError(msg);
+      onNotify(msg, 'error');
+      return;
+    }
+
+    const isIptv = Boolean(parsed.iptvMeta);
+    onLoadLocalPayload({
+      title: parsed.iptvMeta?.title || file.name.replace(/\.[^/.]+$/, ''),
+      subtitle: parsed.iptvMeta?.episode || '本地导入文件',
+      sourceLabel: parsed.iptvMeta?.source,
+      animeId: parsed.iptvMeta?.anime_id,
+      commentId: parsed.iptvMeta?.episode_id,
+      keyword: parsed.iptvMeta?.keyword,
+      rawText: text,
+      rawFormat: isIptv
+        ? 'iptv-raw-v1'
+        : file.name.toLowerCase().endsWith('.xml')
+          ? 'xml'
+          : 'json',
+      videoDuration: parsed.videoDuration,
+      items: parsed.items,
+      iptvMeta: parsed.iptvMeta,
+    });
+    onNotify(
+      `已加载 ${file.name}（${parsed.items.length} 条弹幕${isIptv ? ` · ${IPTV_DANMU_RAW_FORMAT}` : ''}）`,
+      'success'
+    );
+  };
+
+  const handleExport = () => {
+    const list = exportFilteredOnly ? filteredItems : items;
+    if (list.length === 0) {
+      onNotify('没有可导出的弹幕数据', 'error');
+      return;
+    }
+    const stem = sanitizeFileName(
+      payload?.iptvMeta?.stem ||
+        (payload?.subtitle
+          ? `${payload.title} - ${payload.subtitle}`
+          : payload?.title || 'danmu_export')
+    );
+
+    let content = '';
+    let ext = 'json';
+    let mime = 'application/json;charset=utf-8';
+    let exportedCount = list.length;
+
+    switch (exportTarget) {
+      case 'iptv-raw-v1': {
+        const res = serializeToIptvRawV1(
+          list,
+          {
+            title: payload?.iptvMeta?.title || payload?.title || '未命名作品',
+            episode: payload?.iptvMeta?.episode || payload?.subtitle || '第1集',
+            stem,
+            source: payload?.iptvMeta?.source || payload?.sourceLabel,
+            episodeId: payload?.iptvMeta?.episode_id ?? payload?.commentId,
+            animeId: payload?.iptvMeta?.anime_id ?? payload?.animeId,
+            keyword: payload?.iptvMeta?.keyword ?? payload?.keyword,
+            videoDuration: payload?.videoDuration,
+          },
+          settings.iptvConfig
+        );
+        content = res.json;
+        exportedCount = res.saved;
+        ext = 'json';
+        mime = 'application/json;charset=utf-8';
+        break;
+      }
+      case 'xml':
+        content = serializeToBiliXml(list);
+        ext = 'xml';
+        mime = 'application/xml;charset=utf-8';
+        break;
+      case 'json':
+        content = serializeToDdplayJson(list);
+        ext = 'json';
+        mime = 'application/json;charset=utf-8';
+        break;
+      case 'dplayer.json':
+        content = serializeToDplayerJson(list);
+        ext = 'json';
+        mime = 'application/json;charset=utf-8';
+        break;
+      case 'artplayer.json':
+        content = serializeToArtplayerJson(list);
+        ext = 'json';
+        mime = 'application/json;charset=utf-8';
+        break;
+      case 'ass':
+        content = convertToAss(list, settings.assConfig, stem);
+        ext = 'ass';
+        mime = 'text/plain;charset=utf-8';
+        break;
+    }
+
+    const fileName = `${stem}.${ext}`;
+    triggerBrowserDownload(content, fileName, mime);
+    onNotify(`已导出 ${exportedCount} 条弹幕至 ${fileName}`, 'success');
+  };
+
+  // Track vertical geometry inside the 16:9 stage
+  const laneTopPx = (lane: number) => 12 + lane * 26;
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      {/* Top Export & File Import Bar */}
+      <div className="px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shrink-0 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+            {payload ? payload.title : '弹幕预览与格式转换器'}
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5 truncate">
+            {payload ? (
+              <>
+                {payload.subtitle ? `${payload.subtitle} · ` : ''}
+                {payload.iptvMeta ? `${payload.iptvMeta.format} · ` : ''}
+                总计 {items.length} 条 · 筛选后 {filteredItems.length} 条 · 时长{' '}
+                {formatSeconds(maxDuration)}
+              </>
+            ) : (
+              '在搜索/匹配页点击「预览」，或直接拖入本地 iptv-danmu-raw/v1、XML、JSON 弹幕文件进行滚动预览与格式互转'
+            )}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xml,.json,.txt"
+            onChange={(e) => {
+              void handleOpenLocalFile(e.target.files);
+              e.target.value = '';
+            }}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            打开本地弹幕
+          </button>
+
+          {items.length > 0 && (
+            <>
+              {payload && onSendToCleaner && (
+                <button
+                  type="button"
+                  onClick={() => onSendToCleaner(payload)}
+                  className="h-8 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-950/60 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  送去弹幕清洗
+                </button>
+              )}
+
+              <select
+                value={exportTarget}
+                onChange={(e) =>
+                  setExportTarget(e.target.value as ExportTarget)
+                }
+                className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+              >
+                <option value="iptv-raw-v1">
+                  导出 IPTV 统一 JSON (iptv-danmu-raw/v1)
+                </option>
+                <option value="xml">导出 XML（Bilibili标准）</option>
+                <option value="ass">导出 ASS 字幕（防重叠排轨）</option>
+                <option value="json">导出 JSON（弹弹play）</option>
+                <option value="dplayer.json">导出 DPlayer JSON</option>
+                <option value="artplayer.json">导出 ArtPlayer JSON</option>
+              </select>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={exportFilteredOnly}
+                  onChange={(e) => setExportFilteredOnly(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                仅导出筛选结果
+              </label>
+
+              <button
+                type="button"
+                onClick={handleExport}
+                className="h-8 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                导出文件
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Strict Validation Rejection Banner */}
+      {importError && (
+        <div className="mx-6 mt-4 px-4 py-3 text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-lg flex items-center gap-2 shrink-0">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{importError}</span>
+        </div>
+      )}
+
+      {/* Optional IPTV Provenance Audit Bar */}
+      {payload?.iptvMeta && (
+        <div className="px-6 py-2 border-b border-slate-200/80 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0D131F] text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0 font-mono tabular-nums">
+          <span className="text-slate-900 dark:text-slate-200 font-semibold">
+            {payload.iptvMeta.format}
+          </span>
+          {payload.iptvMeta.source && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-sans">{payload.iptvMeta.source}</span>
+            </>
+          )}
+          {payload.iptvMeta.anime_id !== undefined && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>anime_id {payload.iptvMeta.anime_id}</span>
+            </>
+          )}
+          {payload.iptvMeta.episode_id !== undefined && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>episode_id {payload.iptvMeta.episode_id}</span>
+            </>
+          )}
+          {payload.iptvMeta.downloaded !== undefined &&
+            payload.iptvMeta.saved !== undefined && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  清洗 {payload.iptvMeta.saved}/{payload.iptvMeta.downloaded}
+                  {payload.iptvMeta.sampled ? '（已采样）' : ''}
+                </span>
+              </>
+            )}
+          {payload.iptvMeta.fetched_at && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>抓取 {payload.iptvMeta.fetched_at}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Content */}
+      {items.length === 0 ? (
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            void handleOpenLocalFile(e.dataTransfer.files);
+          }}
+          className="flex-1 flex items-center justify-center p-8"
+        >
+          <div className="max-w-md w-full p-8 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-[#111827] text-center space-y-3">
+            <Sparkles className="w-7 h-7 text-slate-400 mx-auto" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              拖入本地弹幕文件（支持 iptv-danmu-raw/v1 / XML / JSON）
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              支持严格校验 iptv-danmu-raw/v1 格式版本、模拟 IPTV 顶部 3 轨道防重叠连续滚动渲染、查看高能弹幕密度分布，并一键导出为 IPTV 统一 JSON、标准 XML 或 ASS 字幕。
+            </p>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+            >
+              选择本地弹幕文件
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+          {/* Left Stage + Density Timeline */}
+          <div className="lg:col-span-5 p-5 flex flex-col gap-4 bg-slate-50/50 dark:bg-[#0D131F] overflow-y-auto">
+            {/* Live 16:9 Stage */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={iptvRenderMode}
+                      onChange={(e) => setIptvRenderMode(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    IPTV 首版模式（顶部 3 轨 · 全白 · 固定字号 · 仅读 p[1]）
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={dropOnOverflow}
+                      onChange={(e) => setDropOnOverflow(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    满轨防重叠丢弃
+                  </label>
+                </div>
+                <span className="font-mono tabular-nums text-slate-500 shrink-0">
+                  {trackCount} 轨 · 同屏 {activeStageComments.length}
+                  {droppedCount > 0 ? ` · 满轨丢弃 ${droppedCount}` : ''}
+                </span>
+              </div>
+
+              <div
+                ref={stageRef}
+                className="relative aspect-video w-full rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none"
+              >
+                {/* Subtle IPTV 3-track safe-zone guide */}
+                {iptvRenderMode && (
+                  <div
+                    className="pointer-events-none absolute inset-x-0 top-0 border-b border-dashed border-slate-700/60"
+                    style={{ height: `${laneTopPx(IPTV_TRACK_COUNT) + 4}px` }}
+                  >
+                    {[0, 1, 2].map((l) => (
+                      <div
+                        key={l}
+                        style={{ top: `${laneTopPx(l)}px` }}
+                        className="absolute left-2 text-[10px] font-mono text-slate-600/70 leading-[22px]"
+                      >
+                        T{l + 1}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeStageComments.length === 0 && (
+                  <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-500 px-6 text-center">
+                    当前时间点（{formatSeconds(currentTime)}）无弹幕，拖动进度条或点击右侧任意弹幕跳转
+                  </div>
+                )}
+
+                {activeStageComments.map((entry) => {
+                  const topPx = laneTopPx(entry.lane);
+                  if (entry.renderMode === 'top') {
+                    return (
+                      <span
+                        key={entry.key}
+                        style={{
+                          top: `${topPx}px`,
+                          color: entry.renderColor,
+                          fontSize: `${STAGE_FONT_PX}px`,
+                        }}
+                        className="absolute left-1/2 -translate-x-1/2 font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                      >
+                        {entry.item.text}
+                      </span>
+                    );
+                  }
+                  if (entry.renderMode === 'bottom') {
+                    return (
+                      <span
+                        key={entry.key}
+                        style={{
+                          bottom: `${16 + entry.lane * 24}px`,
+                          color: entry.renderColor,
+                          fontSize: `${STAGE_FONT_PX}px`,
+                        }}
+                        className="absolute left-1/2 -translate-x-1/2 font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                      >
+                        {entry.item.text}
+                      </span>
+                    );
+                  }
+                  return (
+                    <span
+                      key={entry.key}
+                      style={{
+                        top: `${topPx}px`,
+                        left: 0,
+                        transform: `translate3d(${entry.x.toFixed(1)}px, 0, 0)`,
+                        color: entry.renderColor,
+                        fontSize: `${STAGE_FONT_PX}px`,
+                      }}
+                      className="absolute font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                    >
+                      {entry.item.text}
+                    </span>
+                  );
+                })}
+
+                <div className="absolute bottom-2 left-2.5 text-[10px] font-mono text-slate-500">
+                  {iptvRenderMode ? 'IPTV 顶部 3 轨道区' : '全屏 8 轨道模式'}
+                </div>
+                <div className="absolute bottom-2 right-2.5 text-[11px] font-mono tabular-nums text-slate-300 bg-black/50 px-1.5 py-0.5 rounded">
+                  {formatSeconds(currentTime)} / {formatSeconds(maxDuration)}
+                </div>
+              </div>
+
+              {/* Scrubber Controls */}
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleTogglePlay}
+                  className="h-8 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  {isPlaying ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      暂停
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      预览滚动
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentTime(Math.max(0, firstItemTime))}
+                  title="回到首条弹幕时间点"
+                  className="h-8 px-2 text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={maxDuration}
+                  step={0.1}
+                  value={currentTime}
+                  onChange={(e) => setCurrentTime(Number(e.target.value))}
+                  className="flex-1 accent-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPlaybackRate((r) => (r === 1 ? 2 : r === 2 ? 4 : 1))
+                  }
+                  title="切换预览倍速"
+                  className="h-8 px-2 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md shrink-0 cursor-pointer"
+                >
+                  {playbackRate}x
+                </button>
+              </div>
+            </div>
+
+            {/* Density Timeline Sparkline */}
+            <div className="p-4 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  高能弹幕密度分布（点击柱体跳转）
+                </span>
+                <span className="font-mono tabular-nums text-slate-500">
+                  峰值 {densityBuckets.peak} 条/段
+                </span>
+              </div>
+              <div className="h-24 flex items-end gap-[2px] pt-2">
+                {densityBuckets.buckets.map((count, idx) => {
+                  const pct = Math.max(4, Math.round((count / densityBuckets.peak) * 100));
+                  const bucketSec = (idx / densityBuckets.buckets.length) * maxDuration;
+                  const isCurrent =
+                    Math.abs(currentTime - bucketSec) <
+                    maxDuration / densityBuckets.buckets.length;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setCurrentTime(bucketSec + 0.5)}
+                      title={`${formatSeconds(bucketSec)} · ${count} 条弹幕`}
+                      style={{ height: `${pct}%` }}
+                      className={`flex-1 rounded-t-xs transition-colors cursor-pointer ${
+                        isCurrent
+                          ? 'bg-blue-600'
+                          : 'bg-slate-300 dark:bg-slate-700 hover:bg-blue-400 dark:hover:bg-blue-500'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                <span>00:00</span>
+                <span>{formatSeconds(maxDuration / 2)}</span>
+                <span>{formatSeconds(maxDuration)}</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Right Filterable Table */}
+          <div className="lg:col-span-7 flex flex-col min-h-0 bg-white dark:bg-[#111827]">
+            <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="搜索弹幕内容或发送者 ID…"
+                  className="w-full h-8 pl-8 pr-3 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                />
+              </div>
+
+              <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md text-xs">
+                {(
+                  [
+                    ['all', '全部'],
+                    ['scroll', '滚动'],
+                    ['top', '顶部'],
+                    ['bottom', '底部'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setModeFilter(id)}
+                    className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                      modeFilter === id
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th className="w-24 px-4 py-2 font-mono">p[1] 时间</th>
+                    <th className="w-16 py-2">模式</th>
+                    <th className="w-24 py-2 font-mono">颜色</th>
+                    <th className="py-2 pr-4">弹幕正文 (m)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {filteredItems.slice(0, 600).map((item, idx) => (
+                    <tr
+                      key={`${item.id}-${idx}`}
+                      onClick={() => setCurrentTime(item.time + 0.6)}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
+                    >
+                      <td className="px-4 py-2 font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                        {formatSeconds(item.time)}
+                      </td>
+                      <td className="py-2 text-slate-500 dark:text-slate-400">
+                        {iptvRenderMode ? '滚动' : getDanmuModeLabel(item.mode)}
+                      </td>
+                      <td className="py-2 font-mono text-slate-500 dark:text-slate-400">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            style={{
+                              backgroundColor: iptvRenderMode
+                                ? '#FFFFFF'
+                                : item.colorHex,
+                            }}
+                            className="w-2.5 h-2.5 rounded-xs border border-slate-300 dark:border-slate-600 shrink-0"
+                          />
+                          {iptvRenderMode ? '#FFFFFF' : item.colorHex}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-4 text-slate-900 dark:text-slate-100 break-all">
+                        {item.text}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {filteredItems.length > 600 && (
+                <div className="p-3 text-center text-xs text-slate-500 border-t border-slate-100 dark:border-slate-800">
+                  仅展示前 600 条记录以保持流畅（导出时将包含全部 {filteredItems.length} 条）
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,628 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Download,
+  Eye,
+  FileText,
+  History,
+  Loader2,
+  Search,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import type {
+  CleaningHistoryRecord,
+  CleaningRunReport,
+  DownloadTaskItem,
+} from '../types/danmu';
+import {
+  sanitizeFileName,
+  triggerBrowserDownload,
+} from '../lib/danmuFormats';
+import { GENRE_PROFILES } from '../lib/danmuCleaner';
+import { generateCleaningAuditHtml } from '../lib/cleaningReport';
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+interface HistoryViewProps {
+  cleaningHistory: CleaningHistoryRecord[];
+  downloadHistory: DownloadTaskItem[];
+  getCachedReport: (runId: string) => CleaningRunReport | null;
+  onOpenCleaningReport: (report: CleaningRunReport) => void;
+  onInspectCleanedReport: (report: CleaningRunReport) => void;
+  onDeleteCleaningRecord: (runId: string) => void;
+  onDeleteDownloadRecord: (id: string) => void;
+  onClearCleaningHistory: () => void;
+  onClearDownloadHistory: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+type HistoryFilterTab = 'all' | 'cleaning' | 'download';
+
+function formatDateTime(ts: number): string {
+  return new Date(ts).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+export const HistoryView: React.FC<HistoryViewProps> = ({
+  cleaningHistory,
+  downloadHistory,
+  getCachedReport,
+  onOpenCleaningReport,
+  onInspectCleanedReport,
+  onDeleteCleaningRecord,
+  onDeleteDownloadRecord,
+  onClearCleaningHistory,
+  onClearDownloadHistory,
+  onNotify,
+}) => {
+  const [subTab, setSubTab] = useState<HistoryFilterTab>('all');
+  const [query, setQuery] = useState('');
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [confirmClear, setConfirmClear] = useState<'none' | 'cleaning' | 'download'>('none');
+
+  const totals = useMemo(() => {
+    let totalTokens = 0;
+    let totalPrompt = 0;
+    let totalCompletion = 0;
+    let totalCost = 0;
+    for (const r of cleaningHistory) {
+      const t =
+        r.usage.totalTokens ??
+        r.usage.promptTokens + r.usage.completionTokens + r.usage.embeddingTokens;
+      totalTokens += t;
+      totalPrompt += r.usage.promptTokens || 0;
+      totalCompletion += r.usage.completionTokens || 0;
+      totalCost += r.usage.estimatedCostYuan || 0;
+    }
+    const doneDownloads = downloadHistory.filter((d) => d.status === 'done').length;
+    return {
+      totalTokens,
+      totalPrompt,
+      totalCompletion,
+      totalCost,
+      doneDownloads,
+    };
+  }, [cleaningHistory, downloadHistory]);
+
+  const filteredCleaning = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return cleaningHistory;
+    return cleaningHistory.filter(
+      (r) =>
+        r.title.toLowerCase().includes(q) ||
+        r.episode.toLowerCase().includes(q) ||
+        (r.usage.modelName || '').toLowerCase().includes(q) ||
+        r.topEntities.some((e) => e.name.toLowerCase().includes(q))
+    );
+  }, [cleaningHistory, query]);
+
+  const filteredDownloads = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return downloadHistory;
+    return downloadHistory.filter(
+      (d) =>
+        d.title.toLowerCase().includes(q) ||
+        d.fileName.toLowerCase().includes(q) ||
+        d.format.toLowerCase().includes(q)
+    );
+  }, [downloadHistory, query]);
+
+  const handleDownloadHtmlReport = (rec: CleaningHistoryRecord) => {
+    const full = getCachedReport(rec.runId);
+    if (!full) {
+      onNotify('该历史记录仅保留摘要，完整报告已超出本地缓存上限（保留最近 3 份完整报告）', 'info');
+      return;
+    }
+    const stem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
+    const html = generateCleaningAuditHtml(full);
+    triggerBrowserDownload(html, `${stem}.html`, 'text/html;charset=utf-8');
+    onNotify(`已下载历史审核报告：${stem}.html`, 'success');
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const showCleaning = subTab === 'all' || subTab === 'cleaning';
+  const showDownload = subTab === 'all' || subTab === 'download';
+
+  return (
+    <div className="flex flex-col h-full min-h-0 bg-white dark:bg-[#111827]">
+      {/* Header & Aggregate Metrics */}
+      <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              处理记录（下载记录与弹幕清洗历史）
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              自动持久化保存本机所有弹幕下载记录、清洗统计、Token 消耗明细与最近 3 份完整可视化审核报告
+            </p>
+          </div>
+
+          {/* Search & Sub-tab Controls */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-56">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索剧名、集名、文件名、模型…"
+                className="w-full h-8 pl-8 pr-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md text-xs">
+              {(
+                [
+                  ['all', `全部 (${cleaningHistory.length + downloadHistory.length})`],
+                  ['cleaning', `清洗记录 (${cleaningHistory.length})`],
+                  ['download', `下载记录 (${downloadHistory.length})`],
+                ] as Array<[HistoryFilterTab, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setSubTab(id);
+                    setConfirmClear('none');
+                  }}
+                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                    subTab === id
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40">
+            <div className="text-[11px] text-slate-500">累计清洗任务</div>
+            <div className="mt-1 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {cleaningHistory.length} 次
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">
+              本地持久化保存最近 60 条
+            </div>
+          </div>
+
+          <div className="p-3 rounded-lg border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">累计消耗 Token</div>
+            <div className="mt-1 text-base font-bold font-mono tabular-nums text-blue-700 dark:text-blue-300">
+              {totals.totalTokens.toLocaleString()}
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+              输入 {totals.totalPrompt.toLocaleString()} · 输出 {totals.totalCompletion.toLocaleString()}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40">
+            <div className="text-[11px] text-slate-500">累计估算模型费用</div>
+            <div className="mt-1 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              ¥{totals.totalCost.toFixed(4)}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">
+              按每次任务模型单价累计
+            </div>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40">
+            <div className="text-[11px] text-slate-500">累计下载记录</div>
+            <div className="mt-1 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+              {downloadHistory.length} 次
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">
+              已完成 {totals.doneDownloads} 次（最多保留 150 条）
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Scrollable Content */}
+      <div className="flex-1 overflow-y-auto px-6 py-5 space-y-8">
+        {/* Section 1: Cleaning Records */}
+        {showCleaning && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  弹幕清洗记录 ({filteredCleaning.length})
+                </h3>
+              </div>
+
+              {cleaningHistory.length > 0 && (
+                <div className="flex items-center gap-2 text-xs">
+                  {confirmClear === 'cleaning' ? (
+                    <>
+                      <span className="text-red-600 dark:text-red-400">确认清空全部清洗记录？</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClearCleaningHistory();
+                          setConfirmClear('none');
+                        }}
+                        className="px-2 py-1 text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                      >
+                        确认清空
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClear('none')}
+                        className="px-2 py-1 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClear('cleaning')}
+                      className="text-slate-500 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      清空清洗记录
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {filteredCleaning.length === 0 ? (
+              <div className="py-10 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-400">
+                <History className="w-6 h-6 mx-auto mb-2 opacity-60" />
+                {query ? '未找到匹配的清洗记录' : '暂无弹幕清洗记录，完成一次弹幕清洗后将自动归档至此'}
+              </div>
+            ) : (
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+                {filteredCleaning.map((rec) => {
+                  const fullReport = getCachedReport(rec.runId);
+                  const isExpanded = Boolean(expandedIds[rec.id]);
+                  const totalTok =
+                    rec.usage.totalTokens ??
+                    rec.usage.promptTokens +
+                      rec.usage.completionTokens +
+                      rec.usage.embeddingTokens;
+                  const preCleanTotal =
+                    rec.stepStats.s01PreCleanedSymbols ?? rec.stepStats.s02LikeStripped;
+                  const genreLabel = GENRE_PROFILES[rec.genre]?.label || rec.genre;
+
+                  return (
+                    <div
+                      key={rec.id}
+                      className="p-4 bg-white dark:bg-[#111827] hover:bg-slate-50/50 dark:hover:bg-slate-900/30 transition-colors space-y-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                              {rec.title} · {rec.episode}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {genreLabel} · {rec.windowSec}s 滑窗
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              {formatDateTime(rec.createdAt)}
+                            </span>
+                            <span>模型：{rec.usage.modelName || '未记录'}</span>
+                            <span>耗时：{(rec.elapsedMs / 1000).toFixed(1)}s</span>
+                            <span>
+                              条数：{rec.inputCount} →{' '}
+                              <strong className="text-blue-600 dark:text-blue-400">
+                                {rec.outputCount}
+                              </strong>{' '}
+                              ({rec.actualPerMinute} 条/分，目标 {rec.targetPerMinute})
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Actions */}
+                        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                          {fullReport && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onOpenCleaningReport(fullReport)}
+                                className="h-7 px-2.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-950/70 rounded inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <FileText className="w-3 h-3" />
+                                查看报告
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadHtmlReport(rec)}
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                HTML 报告
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onInspectCleanedReport(fullReport)}
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                预览成片
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleExpand(rec.id)}
+                            className="h-7 px-2 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 border border-slate-200 dark:border-slate-700 rounded inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            详情
+                            {isExpanded ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCleaningRecord(rec.runId)}
+                            title="删除该条清洗记录"
+                            className="h-7 w-7 inline-flex items-center justify-center text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Key Metrics Row: Token + Pre-Clean + Compliance + Top Entities */}
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1 text-[11px]">
+                        <div className="px-2.5 py-2 rounded bg-blue-50/50 dark:bg-blue-950/20 border border-blue-100 dark:border-blue-900/40 font-mono tabular-nums">
+                          <span className="text-slate-500">Token 消耗：</span>
+                          <strong className="text-blue-700 dark:text-blue-300">
+                            {totalTok.toLocaleString()}
+                          </strong>
+                          <span className="text-slate-500 ml-2">
+                            (入 {rec.usage.promptTokens.toLocaleString()} / 出{' '}
+                            {rec.usage.completionTokens.toLocaleString()} / 缓存{' '}
+                            {rec.usage.cacheHitRate}% · ¥{rec.usage.estimatedCostYuan.toFixed(4)})
+                          </span>
+                        </div>
+
+                        <div className="px-2.5 py-2 rounded bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-800 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          第一步预清理 {preCleanTotal}（赞 {rec.stepStats.s01LikeStripped ?? rec.stepStats.s02LikeStripped} / 复读{' '}
+                          {rec.stepStats.s01RepeatStripped ?? 0} / 表情码{' '}
+                          {rec.stepStats.s01StickerStripped ?? 0}）· 平台词{' '}
+                          {rec.stepStats.s02PlatformRemoved} · 不合规{' '}
+                          {rec.stepStats.s02IptvNonCompliantRemoved}
+                        </div>
+
+                        <div className="px-2.5 py-2 rounded bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-800 text-slate-600 dark:text-slate-300 truncate">
+                          <span className="text-slate-400">专有名词：</span>
+                          {rec.topEntities.length > 0
+                            ? rec.topEntities
+                                .slice(0, 6)
+                                .map((e) => `${e.name}(${e.count})`)
+                                .join('、')
+                            : '无'}
+                        </div>
+                      </div>
+
+                      {/* Expandable 14-Step & Gate Audit Summary */}
+                      {isExpanded && (
+                        <div className="pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                          <div className="space-y-1">
+                            <div className="font-sans font-semibold text-slate-800 dark:text-slate-200">
+                              14 道工序漏斗摘要
+                            </div>
+                            <div>
+                              01 归一化 {rec.stepStats.s01Normalized} → 02 过滤剔除{' '}
+                              {rec.stepStats.s02NoiseFiltered} → 03 精确去重{' '}
+                              {rec.stepStats.s03AfterExactDedup} → 04 近似去重{' '}
+                              {rec.stepStats.s04AfterNearDedup}
+                            </div>
+                            <div>
+                              05 实体锁 {rec.stepStats.s05LockedEntityCount} → 09 观影事件{' '}
+                              {rec.stepStats.s09MergedEvents} → 11 AI 生成候选{' '}
+                              {rec.stepStats.s11AiRawGenerated} → 14 上屏{' '}
+                              {rec.stepStats.s14FinalOnScreen}
+                            </div>
+                            <div>
+                              成片构成：AI 原创 {rec.sourceBreakdown.ai} · 模板池{' '}
+                              {rec.sourceBreakdown.template} · 原句保底{' '}
+                              {rec.sourceBreakdown.original}
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="font-sans font-semibold text-slate-800 dark:text-slate-200">
+                              机器检查与请求统计
+                            </div>
+                            <div>
+                              机审通过 {rec.gateStats.passed} · 退回{' '}
+                              {rec.stepStats.s12MachineRejected}（相似{' '}
+                              {rec.gateStats.gate1Similarity} / 跑偏 {rec.gateStats.gate2Drift} /
+                              改剧情 {rec.gateStats.gate3Assertion} / 书面语{' '}
+                              {rec.gateStats.gate4AiTone} / 实体合规{' '}
+                              {rec.gateStats.gate5EntityOrLen}）
+                            </div>
+                            <div>
+                              LLM 请求 {rec.usage.llmRequests} 次 · 向量请求{' '}
+                              {rec.usage.embeddingRequests} 次（向量 Token{' '}
+                              {rec.usage.embeddingTokens.toLocaleString()}）
+                            </div>
+                            {!fullReport && (
+                              <div className="font-sans text-amber-600 dark:text-amber-400">
+                                提示：仅保留历史摘要数据（浏览器本地缓存默认保留最近 3 份完整可视化报告）。
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Section 2: Download Records */}
+        {showDownload && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Download className="w-4 h-4 text-slate-700 dark:text-slate-300" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  弹幕下载记录 ({filteredDownloads.length})
+                </h3>
+              </div>
+
+              {downloadHistory.length > 0 && (
+                <div className="flex items-center gap-2 text-xs">
+                  {confirmClear === 'download' ? (
+                    <>
+                      <span className="text-red-600 dark:text-red-400">确认清空全部下载记录？</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClearDownloadHistory();
+                          setConfirmClear('none');
+                        }}
+                        className="px-2 py-1 text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                      >
+                        确认清空
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClear('none')}
+                        className="px-2 py-1 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClear('download')}
+                      className="text-slate-500 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      清空下载记录
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {filteredDownloads.length === 0 ? (
+              <div className="py-10 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-400">
+                <Download className="w-6 h-6 mx-auto mb-2 opacity-60" />
+                {query ? '未找到匹配的下载记录' : '暂无下载记录，在「搜索与下载」或「批量名单」导出弹幕后会记录在此'}
+              </div>
+            ) : (
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="w-36 px-3.5 py-2 font-mono">时间</th>
+                      <th className="py-2 pr-3">作品 / 文件名</th>
+                      <th className="w-28 py-2 font-mono">格式</th>
+                      <th className="w-32 py-2 font-mono">条数 / 大小</th>
+                      <th className="w-24 py-2">状态</th>
+                      <th className="w-12 py-2 pr-3 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {filteredDownloads.map((task) => (
+                      <tr
+                        key={task.id}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-900/30"
+                      >
+                        <td className="px-3.5 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                          {formatDateTime(task.createdAt)}
+                        </td>
+                        <td className="py-2.5 pr-3 min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate max-w-md">
+                            {task.title}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 truncate max-w-md">
+                            {task.fileName}
+                          </div>
+                          {task.error && (
+                            <div className="text-[11px] text-red-600 dark:text-red-400 mt-0.5">
+                              {task.error}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {task.format}
+                        </td>
+                        <td className="py-2.5 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {task.count !== undefined ? `${task.count} 条` : '—'}
+                          {task.sizeBytes !== undefined ? ` · ${formatFileSize(task.sizeBytes)}` : ''}
+                        </td>
+                        <td className="py-2.5 whitespace-nowrap">
+                          {task.status === 'done' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              已完成
+                            </span>
+                          )}
+                          {task.status === 'downloading' && (
+                            <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              下载中
+                            </span>
+                          )}
+                          {task.status === 'pending' && (
+                            <span className="text-slate-500">等待中</span>
+                          )}
+                          {task.status === 'error' && (
+                            <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-medium">
+                              <AlertCircle className="w-3.5 h-3.5" />
+                              失败
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => onDeleteDownloadRecord(task.id)}
+                            title="删除该条下载记录"
+                            className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+};

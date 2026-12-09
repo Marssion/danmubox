@@ -1,0 +1,6 @@
+{
+  "name": "DanmuBox",
+  "description": "跨平台（macOS & Windows）弹幕搜索、智能匹配与批量下载桌面工具，完整支持 huangxd-/danmu_api 全部接口与自定义默认下载格式。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
