@@ -46,6 +46,7 @@ import {
 interface SearchViewProps {
   profile: ServerProfile;
   settings: AppSettings;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onInspect: (payload: DanmuInspectionPayload) => void;
   onDownloadAndClean: (payload: DanmuInspectionPayload, autoStart?: boolean) => void;
   onAddDownloadLog: (entry: {
@@ -73,6 +74,7 @@ interface SearchViewProps {
 export const SearchView: React.FC<SearchViewProps> = ({
   profile,
   settings,
+  onUpdateSettings,
   onInspect,
   onDownloadAndClean,
   onAddDownloadLog,
@@ -80,6 +82,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onOpenSettings,
   onNotify,
 }) => {
+  const [customLimitMode, setCustomLimitMode] = useState(false);
   const [searchMode, setSearchMode] = useState<'anime' | 'episodes'>('anime');
   const [keyword, setKeyword] = useState('');
   const [episodeFilterInput, setEpisodeFilterInput] = useState('');
@@ -332,8 +335,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
         `已下载 ${fileName}${
           res.count !== undefined
             ? res.sampled && res.downloadedCount
-              ? `（采样 ${res.count}/${res.downloadedCount} 条）`
-              : `（${res.count} 条弹幕）`
+              ? `（均匀采样 ${res.count.toLocaleString()} / 全量 ${res.downloadedCount.toLocaleString()} 条）`
+              : `（全量 ${res.count.toLocaleString()} 条弹幕）`
             : ''
         }`,
         'success'
@@ -453,7 +456,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
         false
       );
       onNotify(
-        `已下载 ${fileName}（${parsed.items.length} 条）并导入弹幕清洗，可调整参数后开始清洗`,
+        `已下载 ${fileName}（${
+          res.sampled && res.downloadedCount
+            ? `采样 ${parsed.items.length.toLocaleString()} / 全量 ${res.downloadedCount.toLocaleString()} 条`
+            : `全量 ${parsed.items.length.toLocaleString()} 条`
+        }）并导入弹幕清洗，可调整参数后开始清洗`,
         'success'
       );
     } catch (err) {
@@ -737,19 +744,19 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   </>
                 ) : (
                   <>
-                    各平台单次公开弹幕池上限参考：
+                    各平台上游全量拉取参考：
                     <span className="text-slate-700 dark:text-slate-300 font-medium">
                       腾讯视频
                     </span>
-                    单集常达 5,000+ 条（需高原始弹幕量优先选）；
+                    按 30 秒分段全量拉取（短番约 6,000+ 条，剧集/电影可达 3～10 万+ 条，需全量优先选）；
+                    <span className="text-slate-700 dark:text-slate-300 font-medium">
+                      爱奇艺
+                    </span>
+                    全量约 1,100～20,000+ 条；
                     <span className="text-slate-700 dark:text-slate-300 font-medium">
                       B站
                     </span>
-                    5分钟短番上限约 1,200～1,400 条、长番/电影可达 3,000～9,600+ 条；
-                    <span className="text-slate-700 dark:text-slate-300 font-medium">
-                      爱奇艺 / 弹弹play
-                    </span>
-                    常规约 1,000～3,000+ 条（悬停或点击上方平台可看详情）。
+                    受公开池时长限制（短番 ~1,400 / 长片 ~9,600 条）。右侧剧集栏下载时可直接选择「全量」或指定弹幕总量。
                   </>
                 )}
               </p>
@@ -896,13 +903,83 @@ export const SearchView: React.FC<SearchViewProps> = ({
               {activeEpisodes.length > 0 && (
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                   共 {activeEpisodes.length} 集 · 已选 {selectedEpisodeIds.size}{' '}
-                  集 · 默认格式 {defaultFormatMeta.label}
+                  集 · 格式 {defaultFormatMeta.label} · 总量{' '}
+                  {settings.iptvConfig.maxComments === 0
+                    ? '全量不限'
+                    : `上限 ${settings.iptvConfig.maxComments.toLocaleString()} 条`}
                 </p>
               )}
             </div>
 
             {activeEpisodes.length > 0 && (
               <div className="flex items-center gap-2 flex-wrap shrink-0">
+                {/* Per-download Danmaku Quantity Selector */}
+                <div className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                    弹幕总量
+                  </span>
+                  <select
+                    aria-label="选择下载弹幕总量"
+                    value={
+                      customLimitMode ||
+                      ![0, 3000, 5000, 10000, 20000].includes(settings.iptvConfig.maxComments)
+                        ? 'custom'
+                        : String(settings.iptvConfig.maxComments)
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === 'custom') {
+                        setCustomLimitMode(true);
+                        if (settings.iptvConfig.maxComments === 0) {
+                          onUpdateSettings({
+                            iptvConfig: {
+                              ...settings.iptvConfig,
+                              maxComments: 8000,
+                            },
+                          });
+                        }
+                      } else {
+                        setCustomLimitMode(false);
+                        onUpdateSettings({
+                          iptvConfig: {
+                            ...settings.iptvConfig,
+                            maxComments: Number(val) || 0,
+                          },
+                        });
+                      }
+                    }}
+                    className="bg-transparent text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                  >
+                    <option value="0">全量</option>
+                    <option value="3000">3,000 条</option>
+                    <option value="5000">5,000 条</option>
+                    <option value="10000">10,000 条</option>
+                    <option value="20000">20,000 条</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                  {(customLimitMode ||
+                    ![0, 3000, 5000, 10000, 20000].includes(settings.iptvConfig.maxComments)) && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={200000}
+                      step={500}
+                      aria-label="自定义下载弹幕条数"
+                      value={settings.iptvConfig.maxComments}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          iptvConfig: {
+                            ...settings.iptvConfig,
+                            maxComments: Math.max(0, Math.min(200000, Number(e.target.value) || 0)),
+                          },
+                        })
+                      }
+                      className="w-20 h-6 px-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
+                      placeholder="0=全量"
+                    />
+                  )}
+                </div>
+
                 <button
                   type="button"
                   disabled={busyEpisodeId !== null || batchDownloading}

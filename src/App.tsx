@@ -709,6 +709,50 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {/* Global Download Quantity Limit Quick Selector */}
+            <div className="hidden md:flex items-center gap-1.5 text-xs">
+              <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                下载总量
+              </span>
+              <select
+                aria-label="下载弹幕总量上限"
+                value={
+                  [0, 3000, 5000, 10000, 20000].includes(settings.iptvConfig.maxComments)
+                    ? String(settings.iptvConfig.maxComments)
+                    : 'custom'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'custom') return;
+                  const nextMax = Number(val) || 0;
+                  updateSettings({
+                    iptvConfig: {
+                      ...settings.iptvConfig,
+                      maxComments: nextMax,
+                    },
+                  });
+                  notify(
+                    nextMax === 0
+                      ? '已切换为「全量不限制」拉取全部上游弹幕'
+                      : `已设置下载弹幕总量上限为 ${nextMax.toLocaleString()} 条（均匀采样）`,
+                    'info'
+                  );
+                }}
+                className="h-8 px-2 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 cursor-pointer"
+              >
+                <option value="0">全量（不限）</option>
+                <option value="3000">3,000 条</option>
+                <option value="5000">5,000 条</option>
+                <option value="10000">10,000 条</option>
+                <option value="20000">20,000 条</option>
+                {![0, 3000, 5000, 10000, 20000].includes(settings.iptvConfig.maxComments) && (
+                  <option value="custom">
+                    自定义 ({settings.iptvConfig.maxComments.toLocaleString()} 条)
+                  </option>
+                )}
+              </select>
+            </div>
+
             {/* Global Default Format Quick Selector */}
             <div className="hidden sm:flex items-center gap-2 text-xs">
               <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
@@ -807,6 +851,7 @@ export default function App() {
             <SearchView
               profile={activeProfile}
               settings={settings}
+              onUpdateSettings={updateSettings}
               onInspect={handleInspect}
               onDownloadAndClean={handleSendToCleaner}
               onAddDownloadLog={addDownloadLog}

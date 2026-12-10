@@ -400,26 +400,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div>
               <label className="block text-slate-500 mb-1">
-                单集最大保留条数（0 = 不采样）
+                下载弹幕总量上限（0 = 全量不限制，适用全部文本格式）
               </label>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <input
                   type="number"
                   min={0}
-                  max={50000}
+                  max={200000}
                   step={500}
                   value={settings.iptvConfig.maxComments}
                   onChange={(e) =>
                     onUpdateSettings({
                       iptvConfig: {
                         ...settings.iptvConfig,
-                        maxComments: Math.max(0, Number(e.target.value) || 0),
+                        maxComments: Math.max(0, Math.min(200000, Number(e.target.value) || 0)),
                       },
                     })
                   }
-                  className="w-full h-8 px-2.5 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  className="w-24 h-8 px-2.5 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
                 />
-                {[0, 2000, 3000].map((preset) => (
+                {[0, 3000, 5000, 10000, 20000].map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -437,7 +437,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         : 'border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
-                    {preset === 0 ? '不限' : preset}
+                    {preset === 0 ? '全量' : preset >= 10000 ? `${preset / 10000}万` : preset}
                   </button>
                 ))}
               </div>

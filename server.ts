@@ -244,6 +244,7 @@ async function startOrVerifyEmbeddedDanmu(options?: {
         SOURCE_ORDER: nextSourceOrder,
         RATE_LIMIT_MAX_REQUESTS: process.env.RATE_LIMIT_MAX_REQUESTS || '0',
         GROUP_MINUTE: process.env.GROUP_MINUTE || '0',
+        DANMU_LIMIT: process.env.DANMU_LIMIT || '0',
         LIKE_SWITCH: process.env.LIKE_SWITCH || 'false',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -403,8 +404,8 @@ function validateAndBuildTargetUrl(
 async function startServer() {
   const app = express();
 
-  app.use(express.json({ limit: '20mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '20mb' }));
+  app.use(express.json({ limit: '80mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '80mb' }));
 
   // Priority #1 at startup: boot & verify embedded huangxd-/danmu_api immediately!
   void startOrVerifyEmbeddedDanmu();
@@ -526,7 +527,7 @@ async function startServer() {
       const fetchInit: RequestInit = {
         method: upperMethod,
         headers,
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.timeout(180000),
       };
 
       if (body !== undefined && upperMethod !== 'GET') {
@@ -626,7 +627,7 @@ async function startServer() {
           method: 'POST',
           headers,
           body: formData,
-          signal: AbortSignal.timeout(45000),
+          signal: AbortSignal.timeout(120000),
         });
 
         const latencyMs = Date.now() - startedAt;
@@ -1051,7 +1052,7 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

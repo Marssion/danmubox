@@ -123,36 +123,36 @@ export const PLATFORM_TAGS: Array<{
     id: 'tencent',
     label: '腾讯视频',
     tag: '@tencent',
-    shortCap: '5000+高量',
-    poolNote: '腾讯视频按时间分段拉取，单集常达 3,000～10,000+ 条（如《罗小黑战记》第1话约 6,025 条），需高原始弹幕量优先选此源',
+    shortCap: '全量可达10万+',
+    poolNote: '腾讯视频按 30 秒分段全量拉取：短番单集约 6,000+ 条，常规剧集 3～5 万条，热门电影可达 7～10 万+ 条（需全量弹幕优先选此源）',
   },
   {
     id: 'iqiyi',
     label: '爱奇艺',
     tag: '@iqiyi',
-    shortCap: '约1000～3000',
-    poolNote: '爱奇艺按 5 分钟分段拉取，短番单集约 1,000 条，常规 45 分钟剧集可达 3,000～8,000+ 条',
+    shortCap: '全量1k～2万+',
+    poolNote: '爱奇艺按 1 分钟分段全量拉取：短番单集约 1,100 条，剧集与热门电影可达 1～2 万+ 条',
   },
   {
     id: 'youku',
     label: '优酷',
     tag: '@youku',
-    shortCap: '约1500～5000',
-    poolNote: '优酷按分钟分段拉取，单集常规约 1,500～5,000 条（受热门程度与接口限流影响）',
+    shortCap: '全量分段拉取',
+    poolNote: '优酷按分钟分段拉取全量弹幕，常规剧集约 3,000～20,000+ 条（受剧集热度与并发限流影响）',
   },
   {
     id: 'imgo',
     label: '芒果TV',
     tag: '@imgo',
-    shortCap: '约1000～4000',
-    poolNote: '芒果TV 按分钟分段拉取，综艺与独播剧弹幕量较丰富，常规约 1,000～4,000 条',
+    shortCap: '全量分段拉取',
+    poolNote: '芒果TV 按分钟分段拉取全量弹幕，热门综艺与独播剧可达 5,000～30,000+ 条',
   },
   {
     id: 'bilibili',
     label: '哔哩哔哩',
     tag: '@bilibili',
-    shortCap: '短番~1200/长片~9000',
-    poolNote: 'B站按视频时长限制单次公开弹幕池上限：5分钟短番约 1,200～1,400 条，24分钟番剧约 3,000 条，长片/电影可达 6,000～9,600+ 条',
+    shortCap: '短番~1400/长片~9600',
+    poolNote: 'B站公开弹幕池按视频时长设上限：5分钟短番约 1,200～1,400 条，24分钟番剧约 3,000 条，长片/电影约 6,000～9,600+ 条（需更多弹幕可改选腾讯/爱奇艺源）',
   },
   {
     id: 'migu',
@@ -589,7 +589,7 @@ function cleanIptvCommentText(raw: string, maxLen: number): string {
 /**
  * Deterministic uniform sampling across sorted danmaku so time distribution stays balanced.
  */
-function uniformSampleSorted<T>(sorted: T[], targetCount: number): T[] {
+export function uniformSampleSorted<T>(sorted: T[], targetCount: number): T[] {
   if (targetCount <= 0 || sorted.length <= targetCount) return sorted;
   const result: T[] = [];
   const step = sorted.length / targetCount;
@@ -598,6 +598,19 @@ function uniformSampleSorted<T>(sorted: T[], targetCount: number): T[] {
     result.push(sorted[idx]);
   }
   return result;
+}
+
+export function sampleDanmuItems(
+  items: ParsedDanmuItem[],
+  maxComments: number
+): { items: ParsedDanmuItem[]; downloaded: number; saved: number; sampled: boolean } {
+  const sorted = [...items].sort((a, b) => a.time - b.time);
+  const downloaded = sorted.length;
+  if (!maxComments || maxComments <= 0 || downloaded <= maxComments) {
+    return { items: sorted, downloaded, saved: downloaded, sampled: false };
+  }
+  const selected = uniformSampleSorted(sorted, maxComments);
+  return { items: selected, downloaded, saved: selected.length, sampled: true };
 }
 
 export interface IptvSerializeMetaInput {

@@ -16,6 +16,9 @@ import {
   convertToAss,
   getFormatMeta,
   parseDanmuText,
+  sampleDanmuItems,
+  serializeToBiliXml,
+  serializeToDdplayJson,
   serializeToIptvRawV1,
 } from './danmuFormats';
 import type { IptvSerializeMetaInput } from './danmuFormats';
@@ -483,12 +486,35 @@ export async function fetchCommentById(
     };
   }
 
+  const maxComments = options.iptvConfig?.maxComments ?? 0;
+
   if (options.format === 'ass' && options.assConfig) {
-    const assText = convertToAss(parsed.items, options.assConfig, options.title);
+    const sampledRes = sampleDanmuItems(parsed.items, maxComments);
+    const assText = convertToAss(sampledRes.items, options.assConfig, options.title);
     return {
       content: assText,
-      rawText: res.text,
-      count: parsed.items.length,
+      rawText: sampledRes.sampled ? serializeToDdplayJson(sampledRes.items) : res.text,
+      count: sampledRes.saved,
+      downloadedCount: sampledRes.downloaded,
+      sampled: sampledRes.sampled,
+      videoDuration: parsed.videoDuration,
+      latencyMs: res.latencyMs,
+      mimeType: meta.mimeType,
+    };
+  }
+
+  if (maxComments > 0 && parsed.items.length > maxComments) {
+    const sampledRes = sampleDanmuItems(parsed.items, maxComments);
+    const serialized =
+      options.format === 'xml' || meta.extension === 'xml'
+        ? serializeToBiliXml(sampledRes.items)
+        : serializeToDdplayJson(sampledRes.items);
+    return {
+      content: serialized,
+      rawText: serialized,
+      count: sampledRes.saved,
+      downloadedCount: sampledRes.downloaded,
+      sampled: true,
       videoDuration: parsed.videoDuration,
       latencyMs: res.latencyMs,
       mimeType: meta.mimeType,
@@ -499,6 +525,8 @@ export async function fetchCommentById(
     content: res.text,
     rawText: res.text,
     count: parsed.items.length,
+    downloadedCount: parsed.items.length,
+    sampled: false,
     videoDuration: parsed.videoDuration,
     latencyMs: res.latencyMs,
     mimeType: meta.mimeType,
@@ -658,12 +686,35 @@ export async function fetchCommentByUrl(
     };
   }
 
+  const maxComments = params.iptvConfig?.maxComments ?? 0;
+
   if (params.format === 'ass' && params.assConfig) {
-    const assText = convertToAss(parsed.items, params.assConfig, params.url);
+    const sampledRes = sampleDanmuItems(parsed.items, maxComments);
+    const assText = convertToAss(sampledRes.items, params.assConfig, params.url);
     return {
       content: assText,
-      rawText: res.text,
-      count: parsed.items.length,
+      rawText: sampledRes.sampled ? serializeToDdplayJson(sampledRes.items) : res.text,
+      count: sampledRes.saved,
+      downloadedCount: sampledRes.downloaded,
+      sampled: sampledRes.sampled,
+      videoDuration: parsed.videoDuration,
+      latencyMs: res.latencyMs,
+      mimeType: meta.mimeType,
+    };
+  }
+
+  if (maxComments > 0 && parsed.items.length > maxComments) {
+    const sampledRes = sampleDanmuItems(parsed.items, maxComments);
+    const serialized =
+      params.format === 'xml' || meta.extension === 'xml'
+        ? serializeToBiliXml(sampledRes.items)
+        : serializeToDdplayJson(sampledRes.items);
+    return {
+      content: serialized,
+      rawText: serialized,
+      count: sampledRes.saved,
+      downloadedCount: sampledRes.downloaded,
+      sampled: true,
       videoDuration: parsed.videoDuration,
       latencyMs: res.latencyMs,
       mimeType: meta.mimeType,
@@ -674,6 +725,8 @@ export async function fetchCommentByUrl(
     content: res.text,
     rawText: res.text,
     count: parsed.items.length,
+    downloadedCount: parsed.items.length,
+    sampled: false,
     videoDuration: parsed.videoDuration,
     latencyMs: res.latencyMs,
     mimeType: meta.mimeType,

@@ -234,7 +234,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     displayAreaRatio: 0.75,
   },
   iptvConfig: {
-    maxComments: 3000,
+    maxComments: 0,
     timeDecimals: 3,
     normalizePlaceholderFields: true,
     includeProvenance: true,

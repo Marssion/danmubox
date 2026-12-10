@@ -1537,7 +1537,7 @@ interface CleaningCheckpoint {
   gateStats: CleaningGateStats;
 }
 
-const CHECKPOINT_PREFIX = 'danmubox_clean_ckpt_v2_';
+const CHECKPOINT_PREFIX = 'danmubox_clean_ckpt_v3_';
 
 function computeSignature(
   title: string,
@@ -2532,7 +2532,6 @@ export async function runDanmakuCleaningPipeline(
     40,
     Math.round(episodeMinutes * Math.max(5, effectiveTargetPerMinute || 70))
   );
-  const densityScale = Math.max(1, Math.min(3.2, effectiveTargetPerMinute / 22));
 
   const moments: ReactionMoment[] = clusters.map((cl) => {
     const centerTime = cl.rawCount > 0 ? cl.timeWeightedSum / cl.rawCount : cl.minTime;
@@ -2645,18 +2644,38 @@ export async function runDanmakuCleaningPipeline(
       74,
       `纯规则离线模式处理 ${moments.length} 个观影事件（零 API 消耗）…`
     );
+    const offlineWeightSum = moments.reduce(
+      (acc, m) => acc + Math.sqrt(Math.max(1, m.rawCount)) + (m.tier === 'A' ? 1.2 : m.tier === 'B' ? 0.5 : 0),
+      0
+    );
+    const offlineTargetMap = new Map<string, number>();
+    const offlineMaxPerMoment = Math.max(8, Math.ceil((densityCap / Math.max(1, moments.length)) * 2.2));
+    for (const m of moments) {
+      const w = Math.sqrt(Math.max(1, m.rawCount)) + (m.tier === 'A' ? 1.2 : m.tier === 'B' ? 0.5 : 0);
+      const rawQ = offlineWeightSum > 0 ? Math.round((w / offlineWeightSum) * densityCap) : 2;
+      offlineTargetMap.set(m.id, Math.max(1, Math.min(offlineMaxPerMoment, rawQ)));
+    }
+    let offlineSum = Array.from(offlineTargetMap.values()).reduce((a, b) => a + b, 0);
+    if (offlineSum < densityCap && moments.length > 0) {
+      const ranked = [...moments].sort((a, b) => b.rawCount - a.rawCount);
+      let cursor = 0;
+      let guard = 0;
+      while (offlineSum < densityCap && guard < densityCap * 2) {
+        const m = ranked[cursor % ranked.length];
+        const cur = offlineTargetMap.get(m.id) || 1;
+        if (cur < offlineMaxPerMoment) {
+          offlineTargetMap.set(m.id, cur + 1);
+          offlineSum += 1;
+        }
+        cursor++;
+        guard++;
+      }
+    }
     for (let i = 0; i < moments.length; i++) {
       const m = moments[i];
       const card = inferRuleEventCard(m.sampleTexts, m.lockedEntities);
       m.eventCard = card;
-      const desired =
-        m.tier === 'A'
-          ? Math.min(6, Math.max(2, Math.ceil((m.rawCount / 2) * Math.min(2.2, densityScale))))
-          : m.tier === 'B'
-            ? Math.min(4, Math.max(1, Math.round((m.rawCount / 2) * Math.min(2, densityScale))))
-            : m.rawCount >= 2 || m.representativeText.length >= 5 || effectiveTargetPerMinute >= 45
-              ? 1
-              : 0;
+      const desired = offlineTargetMap.get(m.id) || 1;
       if (desired > 0) {
         const texts = renderTemplatesForMoment(card, desired, i * 11 + 3, usedGlobalTemplates);
         m.generated = texts.map((text, idx) => ({
@@ -2672,15 +2691,16 @@ export async function runDanmakuCleaningPipeline(
       }
     }
   } else {
-    // ---- Full-AI Mode: Select high-signal, timeline-balanced events & unify Step 10+11 per batch ----
+    // ---- Full-AI Mode: Select high-signal, timeline-balanced events & guarantee planned quota >= 1.28x densityCap ----
     const targetCountMap = new Map<string, number>();
     const selectedForAi: ReactionMoment[] = [];
     const selectedIdSet = new Set<string>();
-    const planBudget = Math.ceil(densityCap * 1.15);
+    // Overshoot plan budget by +28% to absorb ~20-25% 5-gate quality attrition; Stage 5 trims cleanly to exact densityCap
+    const planBudget = Math.ceil(densityCap * 1.28);
 
     const maxAiEvents = Math.min(
       moments.length,
-      Math.max(24, Math.min(180, Math.ceil(densityCap / 4.2)))
+      Math.max(24, Math.min(240, Math.ceil(densityCap / 5.2)))
     );
 
     const scoreMoment = (m: ReactionMoment): number => {
@@ -2720,17 +2740,45 @@ export async function runDanmakuCleaningPipeline(
 
     selectedForAi.sort((a, b) => a.centerTime - b.centerTime);
 
-    // Allocate proportional quotas (2..9 per moment)
+    // Dynamic per-event quota caps that scale cleanly for 5-min, 24-min, and 45-min episodes at high density (e.g. 70+/min)
+    const avgNeededPerEvent = selectedForAi.length > 0 ? planBudget / selectedForAi.length : 4;
+    const dynMaxA = Math.max(10, Math.min(20, Math.ceil(avgNeededPerEvent * 1.85)));
+    const dynMaxB = Math.max(7, Math.min(16, Math.ceil(avgNeededPerEvent * 1.45)));
+    const dynMaxC = Math.max(5, Math.min(12, Math.ceil(avgNeededPerEvent * 1.15)));
+
+    const getMaxQ = (m: ReactionMoment) =>
+      m.tier === 'A' ? dynMaxA : m.tier === 'B' ? dynMaxB : dynMaxC;
+
     const weightSum = selectedForAi.reduce(
       (acc, m) => acc + Math.sqrt(Math.max(1, m.rawCount)) + (m.tier === 'A' ? 1.2 : m.tier === 'B' ? 0.5 : 0),
       0
     );
+    let plannedSum = 0;
     for (const m of selectedForAi) {
       const w = Math.sqrt(Math.max(1, m.rawCount)) + (m.tier === 'A' ? 1.2 : m.tier === 'B' ? 0.5 : 0);
       const rawQuota = weightSum > 0 ? Math.round((w / weightSum) * planBudget) : 3;
       const minQ = m.tier === 'A' ? 3 : 2;
-      const maxQ = m.tier === 'A' ? 9 : m.tier === 'B' ? 6 : 4;
-      targetCountMap.set(m.id, Math.max(minQ, Math.min(maxQ, rawQuota)));
+      const q = Math.max(minQ, Math.min(getMaxQ(m), rawQuota));
+      targetCountMap.set(m.id, q);
+      plannedSum += q;
+    }
+
+    // Exact budget conservation: if clamping reduced plannedSum below planBudget, top up highest-signal moments
+    if (plannedSum < planBudget && selectedForAi.length > 0) {
+      const topUpOrder = [...selectedForAi].sort((a, b) => scoreMoment(b) - scoreMoment(a));
+      let progressed = true;
+      while (plannedSum < planBudget && progressed) {
+        progressed = false;
+        for (const m of topUpOrder) {
+          if (plannedSum >= planBudget) break;
+          const cur = targetCountMap.get(m.id) || 2;
+          if (cur < getMaxQ(m)) {
+            targetCountMap.set(m.id, cur + 1);
+            plannedSum += 1;
+            progressed = true;
+          }
+        }
+      }
     }
 
     for (const m of moments) {
@@ -2752,24 +2800,86 @@ export async function runDanmakuCleaningPipeline(
       }
     }
 
+    const styleDirective = cleaningConfig.customStylePrompt?.trim()
+      ? `\n额外风格要求：${cleaningConfig.customStylePrompt.trim()}`
+      : '';
+    const maxLenLimit = Math.max(12, Math.min(60, cleaningConfig.maxTextLength || 26));
+    const showGlossaryHint =
+      lockedEntities.length > 0
+        ? `本剧已确认专有名词库：${lockedEntities.slice(0, 24).join('、')}`
+        : '';
+
+    const runAuditIntoMoment = (
+      m: ReactionMoment,
+      candidates: string[],
+      roundLabel: string,
+      maxKeep: number
+    ) => {
+      const card = m.eventCard!;
+      const existingNorms = new Set(
+        m.generated.map((g) => normalizeForComparison(g.text))
+      );
+
+      for (const cand of candidates) {
+        if (m.generated.length >= maxKeep) break;
+        s11AiRawGenerated += 1;
+        const clean = stripLikeCountAndNoise(cand);
+        const norm = normalizeForComparison(clean);
+        if (!norm || existingNorms.has(norm)) continue;
+
+        const verdict = auditCandidateComment(
+          clean,
+          m.sampleTexts,
+          card,
+          m.lockedEntities,
+          lockedEntities,
+          {
+            maxJaccard: cleaningConfig.similarityMaxJaccard || 0.42,
+            maxLength: maxLenLimit,
+            filterPlatformTerms: filterPlatformEnabled,
+            filterIptvNonCompliant: filterIptvEnabled,
+            customBlockwords,
+          }
+        );
+        if (verdict.passed) {
+          gateStats.passed += 1;
+          existingNorms.add(norm);
+          m.generated.push({
+            id: `${m.id}-ai-${roundLabel}-${m.generated.length}`,
+            time: Number((m.minTime + m.generated.length * 0.85).toFixed(2)),
+            text: clean,
+            source: 'ai',
+            momentId: m.id,
+            eventSummary: card.event,
+            assertion: card.assertion,
+            emotion: card.emotion,
+          });
+        } else if (verdict.gateFailed) {
+          gateStats[verdict.gateFailed] += 1;
+          if (verdict.reason && m.pitfallReasons.length < 6) {
+            m.pitfallReasons.push(verdict.reason);
+          }
+          pushAuditLog({
+            time: m.centerTime,
+            stage: 'stage4_gate',
+            category: verdict.gateFailed,
+            originalText: cand,
+            reason: verdict.reason || '未通过机器检查闸门',
+            momentId: m.id,
+          });
+        }
+      }
+    };
+
     if (pendingAiMoments.length > 0) {
-      const batchSize = Math.max(4, Math.min(6, cleaningConfig.batchSize || 5));
+      const batchSize = Math.max(4, Math.min(8, cleaningConfig.batchSize || 6));
       const batches: ReactionMoment[][] = [];
       for (let i = 0; i < pendingAiMoments.length; i += batchSize) {
         batches.push(pendingAiMoments.slice(i, i + batchSize));
       }
 
-      const styleDirective = cleaningConfig.customStylePrompt?.trim()
-        ? `\n额外风格要求：${cleaningConfig.customStylePrompt.trim()}`
-        : '';
-      const maxLenLimit = Math.max(12, Math.min(60, cleaningConfig.maxTextLength || 26));
-      const showGlossaryHint =
-        lockedEntities.length > 0
-          ? `本剧已确认专有名词库：${lockedEntities.slice(0, 24).join('、')}`
-          : '';
-
       let completedBatches = 0;
-      const workerCount = Math.max(1, Math.min(2, cleaningConfig.concurrency || 2, batches.length));
+      const workerCount = Math.max(1, Math.min(3, cleaningConfig.concurrency || 3, batches.length));
       let nextBatchCursor = 0;
 
       const processSingleBatch = async (bIdx: number) => {
@@ -2827,7 +2937,7 @@ export async function runDanmakuCleaningPipeline(
             return {
               id: m.id,
               time: formatSeconds(m.centerTime),
-              count_needed: Math.min(11, want + 2),
+              count_needed: Math.min(20, Math.ceil(want * 1.35) + 2),
               allowed_entities: m.lockedEntities,
               raw_comments: m.sampleTexts.slice(0, 5),
             };
@@ -2915,76 +3025,15 @@ export async function runDanmakuCleaningPipeline(
           m.eventCard = cardMap.get(m.id)!;
         }
 
-        // ---- 4.3 Five-Gate Machine Audit ----
+        // ---- 4.3 Five-Gate Machine Audit (keep valid surplus up to 1.3x want to cover gate attrition) ----
         const needFeedbackRewrite: ReactionMoment[] = [];
-
-        const runAuditIntoMoment = (
-          m: ReactionMoment,
-          candidates: string[],
-          roundLabel: string,
-          maxKeep: number
-        ) => {
-          const card = m.eventCard!;
-          const existingNorms = new Set(
-            m.generated.map((g) => normalizeForComparison(g.text))
-          );
-
-          for (const cand of candidates) {
-            if (m.generated.length >= maxKeep) break;
-            s11AiRawGenerated += 1;
-            const clean = stripLikeCountAndNoise(cand);
-            const norm = normalizeForComparison(clean);
-            if (!norm || existingNorms.has(norm)) continue;
-
-            const verdict = auditCandidateComment(
-              clean,
-              m.sampleTexts,
-              card,
-              m.lockedEntities,
-              lockedEntities,
-              {
-                maxJaccard: cleaningConfig.similarityMaxJaccard || 0.42,
-                maxLength: maxLenLimit,
-                filterPlatformTerms: filterPlatformEnabled,
-                filterIptvNonCompliant: filterIptvEnabled,
-                customBlockwords,
-              }
-            );
-            if (verdict.passed) {
-              gateStats.passed += 1;
-              existingNorms.add(norm);
-              m.generated.push({
-                id: `${m.id}-ai-${roundLabel}-${m.generated.length}`,
-                time: Number((m.minTime + m.generated.length * 0.85).toFixed(2)),
-                text: clean,
-                source: 'ai',
-                momentId: m.id,
-                eventSummary: card.event,
-                assertion: card.assertion,
-                emotion: card.emotion,
-              });
-            } else if (verdict.gateFailed) {
-              gateStats[verdict.gateFailed] += 1;
-              if (verdict.reason && m.pitfallReasons.length < 6) {
-                m.pitfallReasons.push(verdict.reason);
-              }
-              pushAuditLog({
-                time: m.centerTime,
-                stage: 'stage4_gate',
-                category: verdict.gateFailed,
-                originalText: cand,
-                reason: verdict.reason || '未通过机器检查闸门',
-                momentId: m.id,
-              });
-            }
-          }
-        };
 
         for (const m of batch) {
           const want = targetCountMap.get(m.id) || 2;
+          const maxKeep = Math.ceil(want * 1.3) + 1;
           const cands = generatedRawMap.get(m.id) || [];
-          runAuditIntoMoment(m, cands, 'r1', want);
-          const minNeeded = m.tier === 'A' ? Math.min(3, want) : Math.min(2, want);
+          runAuditIntoMoment(m, cands, 'r1', maxKeep);
+          const minNeeded = Math.max(2, Math.ceil(want * 0.78));
           if (
             cleaningConfig.enableFeedbackRewrite &&
             m.generated.length < minNeeded &&
@@ -3105,6 +3154,189 @@ export async function runDanmakuCleaningPipeline(
       };
 
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    }
+
+    // ---- 4.4 Density-Gap AI Replenishment Pass (ensures output hits user's targetPerMinute) ----
+    const countCurrentGenerated = () =>
+      moments.reduce((acc, m) => acc + m.generated.length, 0);
+
+    for (let topUpRound = 1; topUpRound <= 2; topUpRound++) {
+      const currentTotal = countCurrentGenerated();
+      const deficit = densityCap - currentTotal;
+      if (
+        deficit <= Math.max(2, Math.floor(densityCap * 0.02)) ||
+        usage.budgetTriggered ||
+        consecutiveErrors >= 3
+      ) {
+        break;
+      }
+
+      checkAbort();
+      reportProgress(
+        4,
+        '段 4.4 · 目标密度差额 AI 补足',
+        Math.min(93, 90 + topUpRound),
+        `当前已产出 ${currentTotal}/${densityCap} 条（差 ${deficit} 条达 ${effectiveTargetPerMinute} 条/分），启动第 ${topUpRound} 轮 AI 原创补足…`
+      );
+
+      // Prefer unselected high-signal moments first (if any), then expand top-heat selected moments with fresh angles
+      const unselectedPool = moments
+        .filter((m) => !selectedIdSet.has(m.id) && m.generated.length === 0)
+        .sort((a, b) => scoreMoment(b) - scoreMoment(a));
+
+      const useUnselected = unselectedPool.length >= Math.min(6, Math.ceil(deficit / 4));
+      const targetBatchCount = Math.min(
+        useUnselected ? unselectedPool.length : selectedForAi.length,
+        Math.max(4, Math.min(36, Math.ceil((deficit * 1.35) / 5)))
+      );
+
+      if (useUnselected && targetBatchCount > 0) {
+        const picked = unselectedPool.slice(0, targetBatchCount);
+        const perMomentWant = Math.max(3, Math.min(10, Math.ceil((deficit * 1.35) / picked.length)));
+        const chunks: ReactionMoment[][] = [];
+        for (let i = 0; i < picked.length; i += 6) {
+          chunks.push(picked.slice(i, i + 6));
+        }
+
+        for (const chunk of chunks) {
+          if (countCurrentGenerated() >= densityCap || usage.budgetTriggered || consecutiveErrors >= 3) break;
+          checkAbort();
+          const payload = JSON.stringify(
+            chunk.map((m) => ({
+              id: m.id,
+              time: formatSeconds(m.centerTime),
+              count_needed: Math.min(14, perMomentWant + 2),
+              allowed_entities: m.lockedEntities,
+              raw_comments: m.sampleTexts.slice(0, 5),
+            }))
+          );
+          try {
+            const res = await callWithBackoff(
+              [
+                { role: 'system', content: INTENT_AND_CREATE_SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content: `作品：《${title}》 ${episode}（题材：${genreProfile.label}，单条上限 ${maxLenLimit} 字）\n${showGlossaryHint}${styleDirective}\n请为以下补充观影事件归纳事件卡并原创生成 count_needed 条弹幕（紧扣讨论焦点，严禁空泛套话）：\n${payload}`,
+                },
+              ],
+              aiConfig.temperature,
+              6144
+            );
+            const rows = extractJsonArray<Partial<EventCard> & { id?: string; comments?: unknown[] }>(res.content);
+            for (const row of rows) {
+              if (!row.id) continue;
+              const m = chunk.find((item) => item.id === row.id);
+              if (!m) continue;
+              selectedIdSet.add(m.id);
+              m.tierReason = '密度差额补充 → AI 原创改写';
+              const fb = inferRuleEventCard(m.sampleTexts, m.lockedEntities);
+              m.eventCard = {
+                event:
+                  typeof row.event === 'string' && row.event.trim().length >= 4
+                    ? row.event.trim().slice(0, 28)
+                    : fb.event,
+                emotion: VALID_EMOTIONS.includes(row.emotion as EventEmotion)
+                  ? (row.emotion as EventEmotion)
+                  : fb.emotion,
+                emotion_strength: Math.max(
+                  1,
+                  Math.min(5, Math.round(Number(row.emotion_strength) || fb.emotion_strength))
+                ),
+                target: VALID_TARGETS.includes(row.target as EventTarget)
+                  ? (row.target as EventTarget)
+                  : fb.target,
+                assertion: VALID_ASSERTIONS.includes(row.assertion as EventAssertion)
+                  ? (row.assertion as EventAssertion)
+                  : fb.assertion,
+                named_entities: m.lockedEntities,
+              };
+              if (Array.isArray(row.comments)) {
+                const beforeLen = m.generated.length;
+                runAuditIntoMoment(
+                  m,
+                  row.comments.map((c) => String(c || '').trim()).filter(Boolean),
+                  `topup${topUpRound}`,
+                  perMomentWant + 2
+                );
+                const added = m.generated.length - beforeLen;
+                if (added > 0) {
+                  s13ReplenishedGroups += 1;
+                  s13ReplenishedCount += added;
+                }
+              }
+            }
+          } catch (err) {
+            if ((err as Error).name === 'AbortError') throw err;
+          }
+        }
+      } else if (selectedForAi.length > 0) {
+        // Expand existing selected moments that still have room for distinct viewer angles
+        const expandable = [...selectedForAi]
+          .filter((m) => m.eventCard)
+          .sort(
+            (a, b) =>
+              (targetCountMap.get(b.id) || 3) - b.generated.length -
+                ((targetCountMap.get(a.id) || 3) - a.generated.length) ||
+              scoreMoment(b) - scoreMoment(a)
+          )
+          .slice(0, Math.min(selectedForAi.length, Math.max(4, Math.min(24, Math.ceil((deficit * 1.4) / 4)))));
+
+        const perMomentExtra = Math.max(3, Math.min(8, Math.ceil((deficit * 1.4) / Math.max(1, expandable.length))));
+        const chunks: ReactionMoment[][] = [];
+        for (let i = 0; i < expandable.length; i += 6) {
+          chunks.push(expandable.slice(i, i + 6));
+        }
+
+        for (const chunk of chunks) {
+          if (countCurrentGenerated() >= densityCap || usage.budgetTriggered || consecutiveErrors >= 3) break;
+          checkAbort();
+          const payload = JSON.stringify(
+            chunk.map((m) => ({
+              id: m.id,
+              count_needed: Math.min(10, perMomentExtra + 2),
+              event_card: m.eventCard,
+              allowed_entities: Array.from(
+                new Set([...m.lockedEntities, ...(m.eventCard?.named_entities || [])])
+              ),
+              reference_only_do_not_copy: m.sampleTexts.slice(0, 4),
+              already_generated_do_not_repeat: m.generated.slice(0, 6).map((g) => g.text),
+            }))
+          );
+          try {
+            const res = await callWithBackoff(
+              [
+                { role: 'system', content: CREATION_SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content: `作品：《${title}》 ${episode}（单条上限 ${maxLenLimit} 字）\n${showGlossaryHint}${styleDirective}\n请为以下事件换全新切入角度补充原创弹幕，严禁与 already_generated_do_not_repeat 或 reference_only_do_not_copy 重复：\n${payload}`,
+                },
+              ],
+              Math.min(0.92, (aiConfig.temperature || 0.75) + 0.08),
+              4096
+            );
+            const rows = extractJsonArray<{ id?: string; comments?: unknown[] }>(res.content);
+            for (const row of rows) {
+              if (!row.id || !Array.isArray(row.comments)) continue;
+              const m = chunk.find((item) => item.id === row.id);
+              if (!m) continue;
+              const beforeLen = m.generated.length;
+              runAuditIntoMoment(
+                m,
+                row.comments.map((c) => String(c || '').trim()).filter(Boolean),
+                `angle${topUpRound}`,
+                beforeLen + perMomentExtra + 2
+              );
+              const added = m.generated.length - beforeLen;
+              if (added > 0) {
+                s13ReplenishedGroups += 1;
+                s13ReplenishedCount += added;
+              }
+            }
+          } catch (err) {
+            if ((err as Error).name === 'AbortError') throw err;
+          }
+        }
+      }
     }
   }
 
