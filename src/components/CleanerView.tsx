@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   AlertCircle,
   ArrowRight,
@@ -10,6 +11,9 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
+  FolderArchive,
+  Globe,
+  Layers,
   Loader2,
   Play,
   RotateCcw,
@@ -18,6 +22,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Trash2,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -25,19 +30,29 @@ import type {
   CleaningGenreSelection,
   CleaningRunReport,
   DanmuInspectionPayload,
+  MediaLookupProfile,
+  VerifiedMediaContext,
 } from '../types/danmu';
 import {
+  convertToAss,
   formatSeconds,
   IPTV_DANMU_RAW_FORMAT,
   parseDanmuText,
   sanitizeFileName,
+  serializeToBiliXml,
   triggerBrowserDownload,
 } from '../lib/danmuFormats';
 import {
   clearCleaningCheckpoint,
+  computeAutoPerEventCaps,
+  draftEpisodeDossierWithAi,
   exportEventMappingCsv,
+  extractImportPreviewKeywords,
   GENRE_PROFILES,
   hasCleaningCheckpoint,
+  lookupMediaMetadata,
+  normalizeGenreTag,
+  PRESET_GENRE_TAGS,
   runDanmakuCleaningPipeline,
 } from '../lib/danmuCleaner';
 import type { CleaningProgressUpdate } from '../lib/danmuCleaner';
@@ -46,63 +61,146 @@ import {
   clusteringMethodText,
   generateCleaningAuditHtml,
 } from '../lib/cleaningReport';
+import { MediaDossierWorkbench } from './MediaDossierWorkbench';
+import {
+  clearPersistedBatchQueue,
+  loadPersistedBatchQueue,
+  savePersistedBatchQueue,
+} from '../lib/batchQueueStore';
+import type { BatchCleanTask } from '../lib/batchQueueStore';
+
+type BatchExportFormat = 'iptv-raw-v1' | 'xml' | 'ass';
 
 interface CleanerViewProps {
   sourcePayload: DanmuInspectionPayload | null;
   initialReport?: CleaningRunReport | null;
+  viewReportNonce?: number;
   autoStartNonce?: number;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onLoadSourcePayload: (payload: DanmuInspectionPayload) => void;
-  onReportCompleted?: (report: CleaningRunReport) => void;
+  onReportCompleted?: (report: CleaningRunReport, options?: { fromBatch?: boolean }) => void;
   onInspectCleaned: (payload: DanmuInspectionPayload) => void;
+  onActiveStatusChange?: (status: { label: string; running: boolean } | null) => void;
   onOpenSettings: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 const PIPELINE_STAGES: Array<{ id: 0 | 1 | 2 | 3 | 4 | 5; name: string }> = [
   { id: 0, name: '段 0 · 第一步预清理（点赞/复读/表情码）' },
-  { id: 1, name: '段 1 · 合规过滤（平台词/IPTV）与去重' },
-  { id: 2, name: '段 2 · AI 研判策略与防切残实体白名单' },
+  { id: 1, name: '段 1 · 合规过滤、去重与联网检索影视简介' },
+  { id: 2, name: '段 2 · AI 结合官方简介构建专有名词库' },
   { id: 3, name: '段 3 · 纯规则 A/B/C 分流' },
   { id: 4, name: '段 4 · AI 原创改写与五道机审闸' },
   { id: 5, name: '段 5 · IPTV 3 轨时间轴回注' },
 ];
 
-type ResultTab = 'report' | 'events' | 'audit' | 'comments';
+type ResultTab = 'report' | 'dossier' | 'events' | 'audit' | 'comments';
+
+function buildDossierFromProfile(
+  rawTitle: string,
+  rawEpisode: string,
+  items: DanmuInspectionPayload['items'],
+  prof: MediaLookupProfile | null
+): {
+  dossier: VerifiedMediaContext;
+  danmakuCandidates: Array<{ term: string; count: number }>;
+} {
+  const preview = extractImportPreviewKeywords(items, rawTitle, rawEpisode, prof);
+  const fallbackProfile: MediaLookupProfile = prof || {
+    matched: false,
+    queryTitle: rawTitle,
+    matchedTitle: rawTitle,
+    countries: [],
+    genres: [],
+    directors: [],
+    actors: [],
+    synopsis: '',
+    episodeTitle: rawEpisode,
+    episodeSynopsis: '',
+    settingNotes: '',
+    keywords: preview.keywords,
+    sources: [],
+    fetchedAt: Date.now(),
+  };
+
+  return {
+    dossier: {
+      profile: fallbackProfile,
+      genreOverride: 'auto',
+      settingNotes: fallbackProfile.settingNotes || '',
+      synopsis: fallbackProfile.synopsis || '',
+      episodeTitle: fallbackProfile.episodeTitle || rawEpisode || '第1集',
+      episodeSynopsis: fallbackProfile.episodeSynopsis || '',
+      actors: [...(fallbackProfile.actors || [])],
+      keywords: preview.keywords,
+      userModified: false,
+    },
+    danmakuCandidates: preview.danmakuCandidates,
+  };
+}
 
 export const CleanerView: React.FC<CleanerViewProps> = ({
   sourcePayload,
   initialReport = null,
+  viewReportNonce = 0,
   autoStartNonce = 0,
   settings,
   onUpdateSettings,
   onLoadSourcePayload,
   onReportCompleted,
   onInspectCleaned,
+  onActiveStatusChange,
   onOpenSettings,
   onNotify,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const batchFileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
   const lastAutoStartRef = useRef<number>(0);
+  const lastViewReportNonceRef = useRef<number>(0);
+  const autoDraftedKeyRef = useRef<string>('');
+  const batchHydratedRef = useRef<boolean>(false);
 
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<CleaningProgressUpdate | null>(null);
   const [report, setReport] = useState<CleaningRunReport | null>(initialReport);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showTuning, setShowTuning] = useState(false);
+  const [dossier, setDossier] = useState<VerifiedMediaContext | null>(null);
+  const [baselineDossier, setBaselineDossier] = useState<VerifiedMediaContext | null>(null);
+  const [danmakuCandidates, setDanmakuCandidates] = useState<Array<{ term: string; count: number }>>(
+    []
+  );
+  const [loadingMedia, setLoadingMedia] = useState(false);
+  const [draftingAi, setDraftingAi] = useState(false);
+
+  // Batch Cleaning Queue & Batch Export State (persisted in IndexedDB across refreshes)
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchTasks, setBatchTasks] = useState<BatchCleanTask[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchExportFormat, setBatchExportFormat] = useState<BatchExportFormat>('iptv-raw-v1');
+  const [batchIncludeHtml, setBatchIncludeHtml] = useState(true);
+  const [batchIncludeCsv, setBatchIncludeCsv] = useState(false);
+  const [batchExporting, setBatchExporting] = useState(false);
 
   // Result view state
   const [resultTab, setResultTab] = useState<ResultTab>('report');
   const [searchQuery, setSearchQuery] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'ai' | 'template' | 'original'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'ai' | 'meme' | 'template' | 'original'>('all');
   const [tierFilter, setTierFilter] = useState<'all' | 'A' | 'B' | 'C'>('all');
   const [auditFilter, setAuditFilter] = useState<
-    'all' | 'preclean' | 'platform_term' | 'iptv_noncompliant' | 'stage4_gate'
+    'all' | 'preclean' | 'platform_term' | 'iptv_noncompliant' | 'stage4_gate' | 'stage5_llm_audit'
   >('all');
 
   const { aiConfig, cleaningConfig } = settings;
+  const customGenreTags = cleaningConfig.customGenreTags || [];
+  const autoDraftEnabled = cleaningConfig.autoDraftEpisodeDossier !== false;
+  const canUseLlmNow =
+    aiConfig.mode !== 'rules-only' &&
+    Boolean(aiConfig.baseUrl.trim()) &&
+    Boolean(aiConfig.model.trim());
 
   const patchCleaning = (patch: Partial<CleaningConfig>) => {
     onUpdateSettings({
@@ -111,6 +209,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         ...patch,
       },
     });
+  };
+
+  const addCustomGenreTags = (tags: string[]) => {
+    const presetSet = new Set(PRESET_GENRE_TAGS);
+    const existing = cleaningConfig.customGenreTags || [];
+    const merged = Array.from(
+      new Set([
+        ...existing,
+        ...tags.map((t) => normalizeGenreTag(t)).filter((t) => t && !presetSet.has(t)),
+      ])
+    ).slice(0, 60);
+    if (merged.length !== existing.length) {
+      patchCleaning({ customGenreTags: merged });
+    }
   };
 
   const checkpointExists = useMemo(() => {
@@ -124,6 +236,63 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     );
   }, [sourcePayload, cleaningConfig.genre, aiConfig.mode, aiConfig.model, running]);
 
+  // Hydrate persisted batch queue from IndexedDB on initial mount
+  useEffect(() => {
+    let cancelled = false;
+    void loadPersistedBatchQueue().then((saved) => {
+      if (cancelled) return;
+      batchHydratedRef.current = true;
+      if (saved && saved.tasks.length > 0) {
+        setBatchTasks((prev) => (prev.length > 0 ? prev : saved.tasks));
+        if (saved.batchMode) {
+          setBatchMode(true);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-persist batch queue to IndexedDB (debounced slightly during rapid progress ticks)
+  useEffect(() => {
+    if (!batchHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void savePersistedBatchQueue(batchTasks, batchMode);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [batchTasks, batchMode]);
+
+  // Warn before accidental browser refresh/close while cleaning is actively running
+  useEffect(() => {
+    if (!running && !batchRunning) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [running, batchRunning]);
+
+  // Report live background cleaning / batch queue status to App sidebar badge
+  useEffect(() => {
+    if (!onActiveStatusChange) return;
+    if (batchRunning) {
+      const done = batchTasks.filter((t) => t.status === 'done').length;
+      const total = batchTasks.filter((t) => t.selected).length || batchTasks.length;
+      onActiveStatusChange({ label: `批量 ${done}/${total}`, running: true });
+    } else if (running) {
+      onActiveStatusChange({
+        label: progress ? `${progress.percent}%` : '清洗中',
+        running: true,
+      });
+    } else if (batchTasks.length > 0) {
+      onActiveStatusChange({ label: `队列 ${batchTasks.length}`, running: false });
+    } else {
+      onActiveStatusChange(null);
+    }
+  }, [batchRunning, running, progress, batchTasks, onActiveStatusChange]);
+
   useEffect(() => {
     setErrorMsg(null);
     if (initialReport) {
@@ -132,16 +301,519 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     }
   }, [initialReport]);
 
+  // Explicitly exit batchMode only when user clicks "查看报告" from History tab
+  useEffect(() => {
+    if (viewReportNonce > 0 && viewReportNonce !== lastViewReportNonceRef.current) {
+      lastViewReportNonceRef.current = viewReportNonce;
+      if (initialReport) {
+        setReport(initialReport);
+        setResultTab('report');
+        setBatchMode(false);
+      }
+    }
+  }, [viewReportNonce, initialReport]);
+
+  const prevSourcePayloadRef = useRef<DanmuInspectionPayload | null>(sourcePayload);
   useEffect(() => {
     setErrorMsg(null);
+    if (sourcePayload && sourcePayload !== prevSourcePayloadRef.current) {
+      prevSourcePayloadRef.current = sourcePayload;
+      setBatchMode(false);
+    }
     // Clear previous run report when a brand-new episode is imported so user tunes params fresh
     if (sourcePayload && (!initialReport || initialReport.title !== (sourcePayload.iptvMeta?.title || sourcePayload.title))) {
       setReport(null);
     }
   }, [sourcePayload, initialReport]);
 
+  // Immediately build editable dossier, fetch live media metadata, and AUTO-RUN AI episode synopsis/keywords extraction
+  useEffect(() => {
+    const rawTitle = (sourcePayload?.iptvMeta?.title || sourcePayload?.title || '').trim();
+    const rawEpisode = (sourcePayload?.iptvMeta?.episode || sourcePayload?.subtitle || '').trim();
+    if (!sourcePayload || !rawTitle) {
+      setDossier(null);
+      setBaselineDossier(null);
+      setDanmakuCandidates([]);
+      setLoadingMedia(false);
+      setDraftingAi(false);
+      return;
+    }
+
+    const sourceKey = `${rawTitle}|${rawEpisode}|${sourcePayload.items.length}|${sourcePayload.items[0]?.text || ''}`;
+
+    // Immediate instant skeleton from imported danmaku (no blank screen while network loads)
+    const initialBuilt = buildDossierFromProfile(rawTitle, rawEpisode, sourcePayload.items, null);
+    setDossier(initialBuilt.dossier);
+    setBaselineDossier(initialBuilt.dossier);
+    setDanmakuCandidates(initialBuilt.danmakuCandidates);
+
+    const ctrl = new AbortController();
+    setLoadingMedia(true);
+
+    const runAutoLookupAndDraft = async () => {
+      let prof: MediaLookupProfile | null = null;
+      try {
+        prof = await lookupMediaMetadata(rawTitle, rawEpisode, ctrl.signal);
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+      }
+      if (ctrl.signal.aborted) return;
+
+      const built = buildDossierFromProfile(rawTitle, rawEpisode, sourcePayload.items, prof);
+      setDossier(built.dossier);
+      setBaselineDossier(built.dossier);
+      setDanmakuCandidates(built.danmakuCandidates);
+      setLoadingMedia(false);
+
+      // Automatically run AI Episode Synopsis, Keywords & Precise Genre extraction on import
+      if (
+        autoDraftEnabled &&
+        canUseLlmNow &&
+        sourcePayload.items.length > 0 &&
+        autoDraftedKeyRef.current !== sourceKey
+      ) {
+        autoDraftedKeyRef.current = sourceKey;
+        setDraftingAi(true);
+        try {
+          const drafted = await draftEpisodeDossierWithAi({
+            title: built.dossier.profile.matchedTitle || rawTitle,
+            episode: built.dossier.episodeTitle || rawEpisode || '第1集',
+            items: sourcePayload.items,
+            mediaProfile: built.dossier.profile,
+            currentSynopsis: built.dossier.synopsis,
+            existingGenrePool: cleaningConfig.customGenreTags || [],
+            aiConfig,
+            signal: ctrl.signal,
+          });
+          if (ctrl.signal.aborted) return;
+          if (drafted.newGenreTags.length > 0) {
+            addCustomGenreTags(drafted.newGenreTags);
+          }
+          setDossier((prev) => {
+            if (!prev || prev.userModified) return prev;
+            const mergedGenres = Array.from(
+              new Set([...(drafted.preciseGenres || []), ...prev.profile.genres])
+            ).slice(0, 8);
+            const nextDossier: VerifiedMediaContext = {
+              ...prev,
+              aiDrafted: true,
+              aiAddedGenreTags: drafted.newGenreTags,
+              genreOverride: drafted.recommendedGenre,
+              settingNotes: drafted.settingNotes || prev.settingNotes,
+              episodeTitle: drafted.episodeTitle || prev.episodeTitle,
+              episodeSynopsis: drafted.episodeSynopsis || prev.episodeSynopsis,
+              profile: {
+                ...prev.profile,
+                genres: mergedGenres,
+              },
+              keywords:
+                drafted.keywords.length > 0
+                  ? Array.from(new Set([...drafted.keywords, ...prev.actors.slice(0, 6)])).slice(0, 32)
+                  : prev.keywords,
+              promptPlaybook: drafted.promptPlaybook || prev.promptPlaybook,
+            };
+            setBaselineDossier(nextDossier);
+            return nextDossier;
+          });
+        } catch (err) {
+          if ((err as Error).name !== 'AbortError') {
+            // Silent fallback: user still has the fetched/rule dossier & can retry manually
+          }
+        } finally {
+          if (!ctrl.signal.aborted) {
+            setDraftingAi(false);
+          }
+        }
+      }
+    };
+
+    void runAutoLookupAndDraft();
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourcePayload]);
+
+  const handleRelookupMedia = async (customTitle: string) => {
+    if (!sourcePayload) return;
+    const rawEpisode = (sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '').trim();
+    setLoadingMedia(true);
+    try {
+      const prof = await lookupMediaMetadata(customTitle, rawEpisode, undefined, true);
+      const built = buildDossierFromProfile(customTitle, rawEpisode, sourcePayload.items, prof);
+      setDossier(built.dossier);
+      setBaselineDossier(built.dossier);
+      setDanmakuCandidates(built.danmakuCandidates);
+      if (prof?.matched) {
+        onNotify(
+          `已重新检索到《${prof.matchedTitle}》（${prof.sources.join(' · ')}），可继续在工作台核对修改`,
+          'success'
+        );
+      } else {
+        onNotify(`未在公开资料库找到「${customTitle}」，可直接在下方手动补充简介与关键词`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重新联网检索失败';
+      onNotify(msg, 'error');
+    } finally {
+      setLoadingMedia(false);
+    }
+  };
+
+  const handleDraftDossierWithAi = async () => {
+    if (!sourcePayload || !dossier) return;
+    if (aiConfig.mode === 'rules-only' || !aiConfig.baseUrl.trim() || !aiConfig.model.trim()) {
+      onNotify('请先在「模型配置」中选择本地模型或云端 API', 'error');
+      return;
+    }
+    const rawTitle = (
+      dossier.profile.matchedTitle ||
+      sourcePayload.iptvMeta?.title ||
+      sourcePayload.title ||
+      ''
+    ).trim();
+    const rawEpisode = (
+      dossier.episodeTitle ||
+      sourcePayload.iptvMeta?.episode ||
+      sourcePayload.subtitle ||
+      '第1集'
+    ).trim();
+    setDraftingAi(true);
+    try {
+      const drafted = await draftEpisodeDossierWithAi({
+        title: rawTitle,
+        episode: rawEpisode,
+        items: sourcePayload.items,
+        mediaProfile: dossier.profile,
+        currentSynopsis: dossier.synopsis,
+        existingGenrePool: cleaningConfig.customGenreTags || [],
+        aiConfig,
+      });
+      if (drafted.newGenreTags.length > 0) {
+        addCustomGenreTags(drafted.newGenreTags);
+      }
+      setDossier((prev) => {
+        if (!prev) return prev;
+        const mergedGenres = Array.from(
+          new Set([...(drafted.preciseGenres || []), ...prev.profile.genres])
+        ).slice(0, 8);
+        return {
+          ...prev,
+          aiDrafted: true,
+          aiAddedGenreTags: Array.from(
+            new Set([...(prev.aiAddedGenreTags || []), ...drafted.newGenreTags])
+          ),
+          userModified: true,
+          genreOverride: drafted.recommendedGenre,
+          settingNotes: drafted.settingNotes || prev.settingNotes,
+          episodeTitle: drafted.episodeTitle || prev.episodeTitle,
+          episodeSynopsis: drafted.episodeSynopsis || prev.episodeSynopsis,
+          profile: {
+            ...prev.profile,
+            genres: mergedGenres,
+          },
+          keywords:
+            drafted.keywords.length > 0
+              ? Array.from(new Set([...drafted.keywords, ...prev.actors.slice(0, 6)])).slice(0, 32)
+              : prev.keywords,
+          promptPlaybook: drafted.promptPlaybook || prev.promptPlaybook,
+        };
+      });
+      onNotify(
+        drafted.newGenreTags.length > 0
+          ? `已提炼当集简介与关键词，并自动新增精准类型词：${drafted.newGenreTags.join('、')}`
+          : '已结合全剧简介与本集弹幕时间轴提炼当集简介、设定与关键词，请核对后开始清洗',
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 提炼当集简介失败';
+      onNotify(msg, 'error');
+    } finally {
+      setDraftingAi(false);
+    }
+  };
+
+  const handleResetDossier = () => {
+    if (baselineDossier) {
+      setDossier(baselineDossier);
+      onNotify('已还原为联网检索初始档案', 'info');
+    }
+  };
+
+  const parseFileToPayload = async (file: File): Promise<DanmuInspectionPayload | null> => {
+    const text = await file.text();
+    const parsed = parseDanmuText(text);
+    if (parsed.validationError || parsed.items.length === 0) {
+      return null;
+    }
+    const isIptv = Boolean(parsed.iptvMeta);
+    return {
+      title: parsed.iptvMeta?.title || file.name.replace(/\.[^/.]+$/, ''),
+      subtitle: parsed.iptvMeta?.episode || '第1集',
+      sourceLabel: parsed.iptvMeta?.source,
+      animeId: parsed.iptvMeta?.anime_id,
+      commentId: parsed.iptvMeta?.episode_id,
+      keyword: parsed.iptvMeta?.keyword,
+      videoDuration: parsed.videoDuration,
+      rawText: text,
+      rawFormat: isIptv ? 'iptv-raw-v1' : file.name.endsWith('.xml') ? 'xml' : 'json',
+      items: parsed.items,
+      iptvMeta: parsed.iptvMeta,
+    };
+  };
+
+  const handleAddBatchFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: BatchCleanTask[] = [];
+    let failedCount = 0;
+    for (const file of Array.from(files)) {
+      try {
+        const payload = await parseFileToPayload(file);
+        if (!payload) {
+          failedCount++;
+          continue;
+        }
+        added.push({
+          id: `bclean-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          payload,
+          selected: true,
+          status: 'pending',
+          percent: 0,
+          statusText: `待清洗（${payload.items.length} 条原始弹幕）`,
+        });
+      } catch {
+        failedCount++;
+      }
+    }
+    if (added.length > 0) {
+      setBatchTasks((prev) => [...prev, ...added]);
+      setBatchMode(true);
+      onNotify(
+        `已加入批量清洗队列 ${added.length} 个文件${failedCount > 0 ? `（跳过 ${failedCount} 个无效文件）` : ''}`,
+        'success'
+      );
+    } else {
+      onNotify('所选文件未能解析出有效弹幕（支持 IPTV JSON / XML / JSON）', 'error');
+    }
+  };
+
+  const handleRunBatchCleaning = async () => {
+    const queue = batchTasks.filter(
+      (t) => t.selected && (t.status === 'pending' || t.status === 'error')
+    );
+    if (queue.length === 0) {
+      onNotify('请先勾选至少一个「待清洗」或「失败」的任务', 'info');
+      return;
+    }
+
+    const ctrl = new AbortController();
+    batchAbortRef.current = ctrl;
+    setBatchRunning(true);
+    let okCount = 0;
+    let errCount = 0;
+
+    const patchTask = (id: string, patch: Partial<BatchCleanTask>) => {
+      setBatchTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    };
+
+    for (let idx = 0; idx < queue.length; idx++) {
+      if (ctrl.signal.aborted) break;
+      const task = queue[idx];
+      const title = task.payload.iptvMeta?.title || task.payload.title || '未命名作品';
+      const episode = task.payload.iptvMeta?.episode || task.payload.subtitle || '第1集';
+
+      patchTask(task.id, {
+        status: 'preparing',
+        percent: 5,
+        error: undefined,
+        statusText: '正在联网检索作品简介并自动 AI 提炼当集档案…',
+      });
+
+      try {
+        let prof: MediaLookupProfile | null = null;
+        try {
+          prof = await lookupMediaMetadata(title, episode, ctrl.signal);
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') throw err;
+        }
+        const built = buildDossierFromProfile(title, episode, task.payload.items, prof);
+        let taskDossier = built.dossier;
+
+        if (autoDraftEnabled && canUseLlmNow && task.payload.items.length > 0) {
+          try {
+            const drafted = await draftEpisodeDossierWithAi({
+              title: taskDossier.profile.matchedTitle || title,
+              episode: taskDossier.episodeTitle || episode,
+              items: task.payload.items,
+              mediaProfile: taskDossier.profile,
+              currentSynopsis: taskDossier.synopsis,
+              existingGenrePool: cleaningConfig.customGenreTags || [],
+              aiConfig,
+              signal: ctrl.signal,
+            });
+            if (drafted.newGenreTags.length > 0) {
+              addCustomGenreTags(drafted.newGenreTags);
+            }
+            taskDossier = {
+              ...taskDossier,
+              aiDrafted: true,
+              aiAddedGenreTags: drafted.newGenreTags,
+              genreOverride: drafted.recommendedGenre,
+              settingNotes: drafted.settingNotes || taskDossier.settingNotes,
+              episodeTitle: drafted.episodeTitle || taskDossier.episodeTitle,
+              episodeSynopsis: drafted.episodeSynopsis || taskDossier.episodeSynopsis,
+              profile: {
+                ...taskDossier.profile,
+                genres: Array.from(
+                  new Set([...(drafted.preciseGenres || []), ...taskDossier.profile.genres])
+                ).slice(0, 8),
+              },
+              keywords:
+                drafted.keywords.length > 0
+                  ? Array.from(new Set([...drafted.keywords, ...taskDossier.actors.slice(0, 6)])).slice(
+                      0,
+                      32
+                    )
+                  : taskDossier.keywords,
+              promptPlaybook: drafted.promptPlaybook || taskDossier.promptPlaybook,
+            };
+          } catch (err) {
+            if ((err as Error).name === 'AbortError') throw err;
+          }
+        }
+
+        patchTask(task.id, {
+          status: 'cleaning',
+          percent: 12,
+          statusText: '启动 14 道工序智能清洗…',
+        });
+
+        const result = await runDanmakuCleaningPipeline({
+          title,
+          episode,
+          source: task.payload.iptvMeta?.source || task.payload.sourceLabel,
+          animeId: task.payload.iptvMeta?.anime_id ?? task.payload.animeId,
+          episodeId: task.payload.iptvMeta?.episode_id ?? task.payload.commentId,
+          keyword: task.payload.iptvMeta?.keyword ?? task.payload.keyword,
+          videoDuration: task.payload.videoDuration,
+          items: task.payload.items,
+          aiConfig,
+          cleaningConfig,
+          iptvConfig: settings.iptvConfig,
+          verifiedContext: taskDossier,
+          resumeFromCheckpoint: true,
+          signal: ctrl.signal,
+          onProgress: (u) => {
+            patchTask(task.id, {
+              percent: u.percent,
+              statusText: `${u.stageLabel} · ${u.percent}%`,
+            });
+          },
+        });
+
+        if (result.strategyAnalysis.preciseGenres && result.strategyAnalysis.preciseGenres.length > 0) {
+          addCustomGenreTags(result.strategyAnalysis.preciseGenres);
+        }
+
+        okCount++;
+        patchTask(task.id, {
+          status: 'done',
+          percent: 100,
+          report: result,
+          statusText: `完成：${result.stage0InputCount} → ${result.outputItems.length} 条（${result.actualPerMinute} 条/分）`,
+        });
+        onReportCompleted?.(result, { fromBatch: true });
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') {
+          patchTask(task.id, {
+            status: 'pending',
+            percent: 0,
+            statusText: '已手动停止，可继续运行',
+          });
+          break;
+        }
+        errCount++;
+        const msg = err instanceof Error ? err.message : '批量清洗失败';
+        patchTask(task.id, {
+          status: 'error',
+          error: msg,
+          statusText: `失败：${msg}`,
+        });
+      }
+    }
+
+    setBatchRunning(false);
+    batchAbortRef.current = null;
+    onNotify(
+      ctrl.signal.aborted
+        ? `已停止批量清洗（本次完成 ${okCount} 集）`
+        : `批量清洗完成：成功 ${okCount} 集${errCount > 0 ? `，失败 ${errCount} 集` : ''}，可一键打包导出 ZIP`,
+      okCount > 0 ? 'success' : 'error'
+    );
+  };
+
+  const handleBatchExportZip = async () => {
+    const doneTasks = batchTasks.filter((t) => t.selected && t.status === 'done' && t.report);
+    if (doneTasks.length === 0) {
+      onNotify('请先勾选至少一个已清洗完成的任务再批量导出', 'info');
+      return;
+    }
+    setBatchExporting(true);
+    try {
+      const zip = new JSZip();
+      for (const task of doneTasks) {
+        const rep = task.report!;
+        const stem = sanitizeFileName(`${rep.title}_${rep.episode}_cleaned`);
+        const folder =
+          settings.zipSubfolders && doneTasks.length > 1
+            ? zip.folder(sanitizeFileName(rep.title || '未命名作品')) || zip
+            : zip;
+
+        if (batchExportFormat === 'iptv-raw-v1') {
+          folder.file(`${stem}.json`, rep.outputIptvJson);
+        } else if (batchExportFormat === 'xml') {
+          folder.file(`${stem}.xml`, serializeToBiliXml(rep.outputItems));
+        } else if (batchExportFormat === 'ass') {
+          folder.file(
+            `${stem}.ass`,
+            convertToAss(rep.outputItems, settings.assConfig, `${rep.title} - ${rep.episode}`)
+          );
+        }
+
+        if (batchIncludeHtml) {
+          const reportStem = sanitizeFileName(`${rep.title}_${rep.episode}_弹幕清洗审核报告`);
+          folder.file(`${reportStem}.html`, generateCleaningAuditHtml(rep));
+        }
+        if (batchIncludeCsv) {
+          const csvStem = sanitizeFileName(`${rep.title}_${rep.episode}_弹幕与审核明细`);
+          folder.file(`${csvStem}.csv`, exportEventMappingCsv(rep));
+        }
+      }
+
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const extLabel =
+        batchExportFormat === 'iptv-raw-v1'
+          ? 'iptv_json'
+          : batchExportFormat;
+      const zipName = `DanmuBox_批量清洗成片_${dateStamp}_${doneTasks.length}集_${extLabel}.zip`;
+      triggerBrowserDownload(blob, zipName, 'application/zip');
+      onNotify(
+        `批量导出完成：已打包 ${doneTasks.length} 集清洗成片${batchIncludeHtml ? ' + HTML 审核报告' : ''}${batchIncludeCsv ? ' + 明细 CSV' : ''}（${zipName}）`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '批量打包 ZIP 失败', 'error');
+    } finally {
+      setBatchExporting(false);
+    }
+  };
+
   const handleOpenLocalFile = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    if (files.length > 1) {
+      await handleAddBatchFiles(files);
+      return;
+    }
     const file = files[0];
     setErrorMsg(null);
     const text = await file.text();
@@ -158,6 +830,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       return;
     }
     const isIptv = Boolean(parsed.iptvMeta);
+    setBatchMode(false);
     onLoadSourcePayload({
       title: parsed.iptvMeta?.title || file.name.replace(/\.[^/.]+$/, ''),
       subtitle: parsed.iptvMeta?.episode || '第1集',
@@ -172,7 +845,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       iptvMeta: parsed.iptvMeta,
     });
     setReport(null);
-    onNotify(`已导入待清洗弹幕 ${file.name}（${parsed.items.length} 条），请确认参数后开始`, 'success');
+    onNotify(
+      `已导入待清洗弹幕 ${file.name}（${parsed.items.length} 条），正在自动联网检索并提炼当集简介与关键词`,
+      'success'
+    );
   };
 
   const handleLoadSampleFile = async () => {
@@ -250,10 +926,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         aiConfig,
         cleaningConfig,
         iptvConfig: settings.iptvConfig,
+        verifiedContext: dossier,
         resumeFromCheckpoint: resume,
         signal: controller.signal,
         onProgress: (u) => setProgress(u),
       });
+      if (result.strategyAnalysis.preciseGenres && result.strategyAnalysis.preciseGenres.length > 0) {
+        addCustomGenreTags(result.strategyAnalysis.preciseGenres);
+      }
       setReport(result);
       setResultTab('report');
       onReportCompleted?.(result);
@@ -379,10 +1059,12 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     const q = searchQuery.trim().toLowerCase();
     return report.complianceAuditLogs.filter((log) => {
       if (auditFilter === 'stage4_gate' && log.stage !== 'stage4_gate') return false;
+      if (auditFilter === 'stage5_llm_audit' && log.stage !== 'stage5_llm_audit') return false;
       if (auditFilter === 'preclean' && log.stage !== 'stage1_like_strip') return false;
       if (
         auditFilter !== 'all' &&
         auditFilter !== 'stage4_gate' &&
+        auditFilter !== 'stage5_llm_audit' &&
         auditFilter !== 'preclean' &&
         log.category !== auditFilter
       ) {
@@ -400,12 +1082,19 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     });
   }, [report, searchQuery, auditFilter]);
 
+  const auditModelSuffix =
+    aiConfig.mode !== 'rules-only' &&
+    (aiConfig.auditModel || '').trim() &&
+    (aiConfig.auditModel || '').trim() !== aiConfig.model.trim()
+      ? ` · 终审/建档：${(aiConfig.auditModel || '').trim()}`
+      : '';
+
   const engineLabel =
     aiConfig.mode === 'rules-only'
       ? '纯规则 + 原创模板池（零成本离线）'
       : aiConfig.mode === 'local'
-        ? `本机模型 · ${aiConfig.model || '未填模型'}`
-        : `云端 API · ${aiConfig.model || '未填模型'}`;
+        ? `本机模型 · ${aiConfig.model || '未填模型'}${auditModelSuffix}`
+        : `云端 API · ${aiConfig.model || '未填模型'}${auditModelSuffix}`;
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -440,9 +1129,21 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".json,.xml,.txt"
             onChange={(e) => {
               void handleOpenLocalFile(e.target.files);
+              e.target.value = '';
+            }}
+            className="hidden"
+          />
+          <input
+            ref={batchFileInputRef}
+            type="file"
+            multiple
+            accept=".json,.xml,.txt"
+            onChange={(e) => {
+              void handleAddBatchFiles(e.target.files);
               e.target.value = '';
             }}
             className="hidden"
@@ -451,11 +1152,25 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={running}
+            disabled={running || batchRunning}
+            title="选择单个文件进入单集工作台，或多选多个文件直接进入批量清洗队列"
             className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <FileUp className="w-3.5 h-3.5" />
             导入本地弹幕
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBatchMode((v) => !v)}
+            className={`h-8 px-3 text-xs font-medium rounded-md border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              batchMode
+                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            批量清洗队列{batchTasks.length > 0 ? ` (${batchTasks.length})` : ''}
           </button>
 
           <button
@@ -511,8 +1226,58 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
       {/* Main Split Workspace */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
-        {/* Left Control Rail: Always-Visible Density + Compliance Filters + Tunable Logic Details */}
+        {/* Left Control Rail: Live Media Profile + Density + Compliance Filters + Tunable Logic Details */}
         <aside className="lg:col-span-4 xl:col-span-3 p-4 bg-slate-50/50 dark:bg-[#0D131F] overflow-y-auto space-y-4">
+          {/* 0. Compact Dossier Status Card (Full Editable Workbench is in Main Panel) */}
+          {sourcePayload && (
+            <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <Globe className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>核实档案状态</span>
+                </div>
+                {loadingMedia ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    检索中…
+                  </span>
+                ) : dossier?.userModified ? (
+                  <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                    已人工核实
+                  </span>
+                ) : dossier?.profile.matched ? (
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    已自动匹配
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-400">待手动补充</span>
+                )}
+              </div>
+
+              {dossier && (
+                <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+                  <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    《{dossier.profile.matchedTitle || sourcePayload.title}》
+                    {dossier.profile.year ? ` (${dossier.profile.year})` : ''}
+                  </div>
+                  <div className="tabular-nums text-slate-500 dark:text-slate-400">
+                    关键词 {dossier.keywords.length} 个 · {dossier.synopsis.trim() ? '含全剧简介' : '无全剧简介'} ·{' '}
+                    {dossier.episodeSynopsis.trim() ? '含当集简介' : '未填当集简介'}
+                  </div>
+                  {report && (
+                    <button
+                      type="button"
+                      onClick={() => setResultTab('dossier')}
+                      className="mt-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      在右侧打开并修改核实档案 →
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 1. Target Density (Always Editable, Default 70/min) */}
           <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
             <div className="flex items-center justify-between gap-2">
@@ -596,7 +1361,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   onChange={(e) => patchCleaning({ filterIptvNonCompliant: e.target.checked })}
                   className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                 />
-                <span>剔除大屏 IPTV 不合规词（低俗/引战/广告/倍速/进度条等）</span>
+                <span>
+                  剔除广电 IPTV 敏感词（涉政/港澳台/地域打卡/低俗/引战/广告/倍速等）
+                </span>
               </label>
             </div>
             <div>
@@ -656,8 +1423,192 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                 )}
               </button>
 
-              {showTuning && (
-                <div className="mt-3 space-y-3 text-xs">
+              {showTuning && (() => {
+                const autoCaps = computeAutoPerEventCaps(cleaningConfig.targetPerMinute || 70);
+                const rA = Math.max(0, Number(cleaningConfig.tierRatioA ?? 50));
+                const rB = Math.max(0, Number(cleaningConfig.tierRatioB ?? 30));
+                const rC = Math.max(0, Number(cleaningConfig.tierRatioC ?? 20));
+                const rSum = rA + rB + rC || 100;
+                const cropPct = Math.max(0, Math.min(85, Number(cleaningConfig.eventCropPercent || 0)));
+
+                return (
+                <div className="mt-3 space-y-3.5 text-xs">
+                  {/* Group A: Event Budget, Crop Ratio & Per-Event Caps */}
+                  <div className="p-2.5 rounded-md bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                    <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      事件裁剪与单事件条数分配
+                    </div>
+
+                    {/* Per-event max comments (A / B / C) */}
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                        <span>单事件弹幕上限（0 = 随密度自动）</span>
+                        <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400">
+                          自动: A≤{autoCaps.maxA} B≤{autoCaps.maxB} C≤{autoCaps.maxC}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <div>
+                          <label className="block text-[10px] text-blue-600 dark:text-blue-400 mb-0.5">
+                            A 级上限
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={25}
+                            disabled={running}
+                            value={cleaningConfig.perEventMaxA || 0}
+                            onChange={(e) =>
+                              patchCleaning({
+                                perEventMaxA: Math.max(0, Math.min(25, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-emerald-600 dark:text-emerald-400 mb-0.5">
+                            B 级上限
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={20}
+                            disabled={running}
+                            value={cleaningConfig.perEventMaxB || 0}
+                            onChange={(e) =>
+                              patchCleaning({
+                                perEventMaxB: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-amber-600 dark:text-amber-400 mb-0.5">
+                            C 级上限
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={15}
+                            disabled={running}
+                            value={cleaningConfig.perEventMaxC || 0}
+                            onChange={(e) =>
+                              patchCleaning({
+                                perEventMaxC: Math.max(0, Math.min(15, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
+                        填 0 时按「{cleaningConfig.targetPerMinute || 70} 条/分」并结合原事件热度与时长自动封顶（低热事件不硬凑水字数，高热事件不挤爆 3 轨）。
+                      </p>
+                    </div>
+
+                    {/* Event crop ratio % */}
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                        <span>低频冗余事件裁剪比例</span>
+                        <span className="font-mono text-slate-800 dark:text-slate-200">
+                          {cropPct === 0
+                            ? '0%（随密度自动）'
+                            : `裁剪 ${cropPct}% · 保留 ${100 - cropPct}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={85}
+                        step={5}
+                        disabled={running}
+                        value={cropPct}
+                        onChange={(e) =>
+                          patchCleaning({ eventCropPercent: Number(e.target.value) })
+                        }
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+
+                    {/* Stratified A/B/C tier retention percentages */}
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                        <span>A / B / C 分层保留权重（%）</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {Math.round((rA / rSum) * 100)}/{Math.round((rB / rSum) * 100)}/{Math.round((rC / rSum) * 100)}%
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          disabled={running}
+                          value={cleaningConfig.tierRatioA ?? 50}
+                          onChange={(e) =>
+                            patchCleaning({
+                              tierRatioA: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                            })
+                          }
+                          title="A 级占比权重"
+                          className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          disabled={running}
+                          value={cleaningConfig.tierRatioB ?? 30}
+                          onChange={(e) =>
+                            patchCleaning({
+                              tierRatioB: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                            })
+                          }
+                          title="B 级占比权重"
+                          className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          disabled={running}
+                          value={cleaningConfig.tierRatioC ?? 20}
+                          onChange={(e) =>
+                            patchCleaning({
+                              tierRatioC: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                            })
+                          }
+                          title="C 级占比权重"
+                          className="w-full h-7 px-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded"
+                        />
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 mt-1.5">
+                        {(
+                          [
+                            ['均衡', 50, 30, 20],
+                            ['热梗优先', 65, 25, 10],
+                            ['广覆盖', 40, 35, 25],
+                          ] as const
+                        ).map(([label, a, b, c]) => (
+                          <button
+                            key={label}
+                            type="button"
+                            disabled={running}
+                            onClick={() =>
+                              patchCleaning({ tierRatioA: a, tierRatioB: b, tierRatioC: c })
+                            }
+                            className="py-1 text-[10px] rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-400 hover:border-blue-500 hover:text-blue-600 cursor-pointer"
+                          >
+                            {label} {a}/{b}/{c}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Group B: Genre, Clustering & Audit Gate Thresholds */}
                   <div>
                     <label className="block text-[11px] text-slate-500 mb-1">
                       题材档位覆盖
@@ -720,6 +1671,27 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <label className="block text-[11px] text-slate-500 mb-1">
+                        单条最小字数
+                      </label>
+                      <input
+                        type="number"
+                        min={2}
+                        max={10}
+                        disabled={running}
+                        value={cleaningConfig.minTextLength || 3}
+                        onChange={(e) =>
+                          patchCleaning({
+                            minTextLength: Math.max(
+                              2,
+                              Math.min(10, Number(e.target.value) || 3)
+                            ),
+                          })
+                        }
+                        className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">
                         单条最大字数
                       </label>
                       <input
@@ -760,8 +1732,30 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                         className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
                       />
                     </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">
+                        A 级热簇阈值（0=≥4）
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={12}
+                        disabled={running}
+                        value={cleaningConfig.tierAMinCount || 0}
+                        onChange={(e) =>
+                          patchCleaning({
+                            tierAMinCount: Math.max(
+                              0,
+                              Math.min(12, Number(e.target.value) || 0)
+                            ),
+                          })
+                        }
+                        className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
+                      />
+                    </div>
                   </div>
 
+                  {/* Group C: AI Style, Entities & Execution Speed */}
                   <div>
                     <label className="block text-[11px] text-slate-500 mb-1">
                       补充 AI 改写风格指令（可选）
@@ -790,23 +1784,43 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                     />
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] text-slate-500 mb-1">
-                      LLM 打包粒度（组/批）
-                    </label>
-                    <input
-                      type="number"
-                      min={2}
-                      max={14}
-                      disabled={running}
-                      value={cleaningConfig.batchSize}
-                      onChange={(e) =>
-                        patchCleaning({
-                          batchSize: Math.max(2, Math.min(14, Number(e.target.value) || 8)),
-                        })
-                      }
-                      className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
-                    />
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">
+                        LLM 打包粒度（组/批）
+                      </label>
+                      <input
+                        type="number"
+                        min={4}
+                        max={20}
+                        disabled={running}
+                        value={cleaningConfig.batchSize}
+                        onChange={(e) =>
+                          patchCleaning({
+                            batchSize: Math.max(4, Math.min(20, Number(e.target.value) || 16)),
+                          })
+                        }
+                        className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">
+                        AI 并发请求数
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={12}
+                        disabled={running}
+                        value={cleaningConfig.concurrency || 10}
+                        onChange={(e) =>
+                          patchCleaning({
+                            concurrency: Math.max(1, Math.min(12, Number(e.target.value) || 10)),
+                          })
+                        }
+                        className="w-full h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
+                      />
+                    </div>
                   </div>
 
                   <div className="space-y-1.5 text-slate-700 dark:text-slate-300 pt-1">
@@ -826,6 +1840,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       <input
                         type="checkbox"
                         disabled={running}
+                        checked={cleaningConfig.enableFinalLlmAudit !== false}
+                        onChange={(e) =>
+                          patchCleaning({ enableFinalLlmAudit: e.target.checked })
+                        }
+                        className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span>
+                        上屏前启用大模型最终审核清理（按作品档案复核剔除漏网非剧情/违规弹幕，并修正专名错别字）
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={running}
                         checked={cleaningConfig.enforceIptv3TrackSpacing}
                         onChange={(e) =>
                           patchCleaning({ enforceIptv3TrackSpacing: e.target.checked })
@@ -833,6 +1861,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                         className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                       />
                       <span>按 IPTV 顶部 3 轨道入屏间距自动错峰回注</span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={running}
+                        checked={cleaningConfig.allowMemeVerbatim !== false}
+                        onChange={(e) =>
+                          patchCleaning({ allowMemeVerbatim: e.target.checked })
+                        }
+                        className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span>
+                        经典热梗原样直留（命中影视/剧集高频热梗且过合规时，直留 1 条原梗）
+                      </span>
                     </label>
                     <label className="flex items-start gap-2 cursor-pointer">
                       <input
@@ -849,8 +1891,42 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       </span>
                     </label>
                   </div>
+
+                  <div className="pt-1 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={() =>
+                        patchCleaning({
+                          genre: 'auto',
+                          autoDetectStrategy: true,
+                          perEventMaxA: 0,
+                          perEventMaxB: 0,
+                          perEventMaxC: 0,
+                          eventCropPercent: 0,
+                          tierRatioA: 50,
+                          tierRatioB: 30,
+                          tierRatioC: 20,
+                          tierAMinCount: 0,
+                          similarityMaxJaccard: 0.42,
+                          minTextLength: 3,
+                          maxTextLength: 26,
+                          windowSecOverride: 0,
+                          batchSize: 16,
+                          concurrency: 10,
+                          allowMemeVerbatim: true,
+                          enableFinalLlmAudit: true,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      恢复微调默认项
+                    </button>
+                  </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
 
@@ -943,74 +2019,385 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           )}
         </aside>
 
-        {/* Right Workspace: Empty/Ready or Visual Audit Report + Tables */}
+        {/* Right Workspace: Batch Cleaning Queue / Editable Dossier Workbench / Running / Visual Audit Report */}
         <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-white dark:bg-[#111827]">
-          {!report ? (
+          {batchMode ? (
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
-                void handleOpenLocalFile(e.dataTransfer.files);
+                void handleAddBatchFiles(e.dataTransfer.files);
               }}
-              className="flex-1 flex items-center justify-center p-8"
+              className="flex-1 flex flex-col min-h-0"
             >
-              <div className="max-w-lg w-full p-8 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-slate-50/40 dark:bg-slate-900/30 text-center space-y-4">
-                {running ? (
-                  <Loader2 className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto animate-spin" />
-                ) : (
-                  <Sparkles className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto" />
-                )}
-                <div className="space-y-1.5">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {running
-                      ? progress?.stageLabel || '正在执行 14 道工序智能清洗…'
-                      : sourcePayload
-                        ? `已导入 ${sourcePayload.items.length} 条待清洗弹幕 — 请确认左侧参数后开始`
-                        : '从「搜索与下载」点击下载并清洗，或拖入本地弹幕'}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    {running
-                      ? progress?.detail || 'AI 正在分析题材、专有名词白名单并执行合规清洗与改写…'
-                      : sourcePayload
-                        ? `当前目标密度 ${cleaningConfig.targetPerMinute} 条/分，已开启点赞剥离、平台特征词过滤与 IPTV 大屏合规检查。调整完左侧参数后点击下方按钮开始。`
-                        : `当前引擎「${engineLabel}」。清洗完成后将在本页展示 14 道工序可视化审核报告，并支持一键下载 HTML 报告、CSV 明细与 IPTV JSON。`}
-                  </p>
-                </div>
+              {/* Batch Queue Header & Export Controls */}
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#0D131F] shrink-0 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <span>多集批量清洗与批量导出队列</span>
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      共 {batchTasks.length} 个文件 · 已完成{' '}
+                      {batchTasks.filter((t) => t.status === 'done').length} 集 · 待清洗{' '}
+                      {batchTasks.filter((t) => t.status === 'pending' || t.status === 'error').length} 集
+                      （每集自动联网检索 + 自动 AI 提炼当集简介与关键词，并应用左侧密度与合规规则）
+                    </p>
+                  </div>
 
-                {!running && (
-                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                    {sourcePayload ? (
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    <button
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={() => batchFileInputRef.current?.click()}
+                      className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <FileUp className="w-3.5 h-3.5" />
+                      添加多集弹幕文件
+                    </button>
+
+                    {batchTasks.length > 0 && !batchRunning && (
                       <button
                         type="button"
-                        onClick={() => void handleRunCleaning(false)}
-                        className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => {
+                          setBatchTasks([]);
+                          void clearPersistedBatchQueue();
+                        }}
+                        className="h-8 px-2.5 text-xs text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-md cursor-pointer"
                       >
-                        <Play className="w-3.5 h-3.5" />
-                        确认参数并开始清洗
+                        清空队列
+                      </button>
+                    )}
+
+                    {batchRunning ? (
+                      <button
+                        type="button"
+                        onClick={() => batchAbortRef.current?.abort()}
+                        className="h-8 px-3.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        停止批量清洗
                       </button>
                     ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <FileUp className="w-3.5 h-3.5" />
-                          选择本地弹幕文件
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleLoadSampleFile()}
-                          className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                        >
-                          加载《兰香如故》示例（1922 条）
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        disabled={
+                          batchTasks.filter(
+                            (t) => t.selected && (t.status === 'pending' || t.status === 'error')
+                          ).length === 0
+                        }
+                        onClick={() => void handleRunBatchCleaning()}
+                        className="h-8 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        开始批量清洗
+                      </button>
                     )}
                   </div>
+                </div>
+
+                {/* Batch Export ZIP Toolbar */}
+                <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="text-slate-500">批量导出格式：</span>
+                      <select
+                        value={batchExportFormat}
+                        onChange={(e) => setBatchExportFormat(e.target.value as BatchExportFormat)}
+                        className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                      >
+                        <option value="iptv-raw-v1">IPTV JSON (iptv-danmu-raw/v1)</option>
+                        <option value="xml">B站标准 XML</option>
+                        <option value="ass">ASS 字幕文件</option>
+                      </select>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={batchIncludeHtml}
+                        onChange={(e) => setBatchIncludeHtml(e.target.checked)}
+                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span>附带 HTML 审核报告</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={batchIncludeCsv}
+                        onChange={(e) => setBatchIncludeCsv(e.target.checked)}
+                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span>附带弹幕明细 CSV</span>
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      batchExporting ||
+                      batchTasks.filter((t) => t.selected && t.status === 'done' && t.report)
+                        .length === 0
+                    }
+                    onClick={() => void handleBatchExportZip()}
+                    className="h-8 px-3.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {batchExporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderArchive className="w-3.5 h-3.5" />
+                    )}
+                    批量导出已清洗内容 (ZIP ·{' '}
+                    {batchTasks.filter((t) => t.selected && t.status === 'done' && t.report).length} 集)
+                  </button>
+                </div>
+              </div>
+
+              {/* Batch Queue Table */}
+              <div className="flex-1 overflow-y-auto">
+                {batchTasks.length === 0 ? (
+                  <div className="h-full flex items-center justify-center p-8">
+                    <div className="max-w-md w-full p-8 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-slate-50/40 dark:bg-slate-900/30 text-center space-y-3">
+                      <Layers className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto" />
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        拖入或多选多个弹幕文件，一键批量清洗并打包导出
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                        支持一次性导入多集 <code className="font-mono">.json</code> /{' '}
+                        <code className="font-mono">.xml</code> 弹幕文件，逐集自动检索影视设定、自动 AI 提炼当集简介与关键词并清洗，完成后支持一键打包导出全套清洗成片与审核报告 ZIP。
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => batchFileInputRef.current?.click()}
+                        className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileUp className="w-3.5 h-3.5" />
+                        多选导入弹幕文件
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="w-10 px-4 py-2.5">
+                          <input
+                            type="checkbox"
+                            checked={batchTasks.length > 0 && batchTasks.every((t) => t.selected)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setBatchTasks((prev) => prev.map((t) => ({ ...t, selected: checked })));
+                            }}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                          />
+                        </th>
+                        <th className="py-2.5">作品 / 集数 / 文件名</th>
+                        <th className="w-24 py-2.5 font-mono">原始条数</th>
+                        <th className="w-64 py-2.5">清洗进度与结果</th>
+                        <th className="w-40 px-4 py-2.5 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {batchTasks.map((task) => (
+                        <tr
+                          key={task.id}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-900/30"
+                        >
+                          <td className="px-4 py-3 align-top">
+                            <input
+                              type="checkbox"
+                              disabled={batchRunning && task.status === 'cleaning'}
+                              checked={task.selected}
+                              onChange={(e) =>
+                                setBatchTasks((prev) =>
+                                  prev.map((t) =>
+                                    t.id === task.id ? { ...t, selected: e.target.checked } : t
+                                  )
+                                )
+                              }
+                              className="rounded border-slate-300 text-blue-600 focus:ring-blue-600 mt-0.5"
+                            />
+                          </td>
+                          <td className="py-3 pr-3 align-top min-w-0">
+                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate max-w-md">
+                              {task.payload.iptvMeta?.title || task.payload.title} ·{' '}
+                              {task.payload.iptvMeta?.episode || task.payload.subtitle || '第1集'}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 truncate max-w-md mt-0.5">
+                              {task.fileName}
+                            </div>
+                          </td>
+                          <td className="py-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 align-top">
+                            {task.payload.items.length.toLocaleString()}
+                          </td>
+                          <td className="py-3 pr-3 align-top space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              {task.status === 'done' && (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              )}
+                              {(task.status === 'preparing' || task.status === 'cleaning') && (
+                                <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+                              )}
+                              {task.status === 'error' && (
+                                <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                              )}
+                              <span
+                                className={
+                                  task.status === 'done'
+                                    ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                    : task.status === 'error'
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-slate-600 dark:text-slate-300'
+                                }
+                              >
+                                {task.statusText}
+                              </span>
+                            </div>
+                            {(task.status === 'preparing' || task.status === 'cleaning') && (
+                              <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                                <div
+                                  className="h-full bg-blue-600 transition-all duration-300"
+                                  style={{ width: `${task.percent}%` }}
+                                />
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right align-top whitespace-nowrap space-x-1">
+                            {task.report && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReport(task.report!);
+                                    setResultTab('report');
+                                    setBatchMode(false);
+                                  }}
+                                  className="h-7 px-2 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded cursor-pointer"
+                                >
+                                  查看报告
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const parsed = parseDanmuText(task.report!.outputIptvJson);
+                                    onInspectCleaned({
+                                      title: task.report!.title,
+                                      subtitle: `${task.report!.episode}（批量清洗成片）`,
+                                      sourceLabel: parsed.iptvMeta?.source,
+                                      videoDuration: task.report!.episodeDurationSec,
+                                      rawText: task.report!.outputIptvJson,
+                                      rawFormat: 'iptv-raw-v1',
+                                      items: parsed.items,
+                                      iptvMeta: parsed.iptvMeta,
+                                    });
+                                  }}
+                                  className="h-7 px-2 text-[11px] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                                >
+                                  预览
+                                </button>
+                              </>
+                            )}
+                            {!batchRunning && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBatchTasks((prev) => prev.filter((t) => t.id !== task.id))
+                                }
+                                title="从队列移除"
+                                className="h-7 w-7 inline-flex items-center justify-center text-slate-400 hover:text-red-600 rounded cursor-pointer align-middle"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 )}
               </div>
             </div>
+          ) : !report ? (
+            sourcePayload && dossier && !running ? (
+              <MediaDossierWorkbench
+                rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
+                rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
+                itemCount={sourcePayload.items.length}
+                durationSec={
+                  sourcePayload.videoDuration ||
+                  (sourcePayload.items.length > 0
+                    ? sourcePayload.items[sourcePayload.items.length - 1].time
+                    : 0)
+                }
+                targetPerMinute={cleaningConfig.targetPerMinute}
+                dossier={dossier}
+                danmakuCandidates={danmakuCandidates}
+                customGenreTags={customGenreTags}
+                autoDraftEnabled={autoDraftEnabled}
+                loadingMedia={loadingMedia}
+                draftingAi={draftingAi}
+                canUseLlm={canUseLlmNow}
+                running={running}
+                hasExistingReport={false}
+                onChangeDossier={(updater) => setDossier((prev) => (prev ? updater(prev) : prev))}
+                onAddCustomGenreTags={addCustomGenreTags}
+                onToggleAutoDraft={(enabled) => patchCleaning({ autoDraftEpisodeDossier: enabled })}
+                onRelookup={(q) => void handleRelookupMedia(q)}
+                onDraftWithAi={() => void handleDraftDossierWithAi()}
+                onResetDossier={handleResetDossier}
+                onStartCleaning={() => void handleRunCleaning(false)}
+                onOpenLocalFile={() => fileInputRef.current?.click()}
+              />
+            ) : (
+              <div
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleOpenLocalFile(e.dataTransfer.files);
+                }}
+                className="flex-1 flex items-center justify-center p-8"
+              >
+                <div className="max-w-lg w-full p-8 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-slate-50/40 dark:bg-slate-900/30 text-center space-y-4">
+                  {running ? (
+                    <Loader2 className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto animate-spin" />
+                  ) : (
+                    <Sparkles className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto" />
+                  )}
+                  <div className="space-y-1.5">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {running
+                        ? progress?.stageLabel || '正在执行 14 道工序智能清洗…'
+                        : '从「搜索与下载」点击下载并清洗，或拖入本地弹幕'}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {running
+                        ? progress?.detail || 'AI 正在结合核实档案、当集简介与关键词执行合规清洗与原创改写…'
+                        : `导入原始弹幕后，系统将自动联网检索作品全剧简介、设定、当集简介与关键词并展示在此工作台，供你核实修改后再开始清洗。`}
+                    </p>
+                  </div>
+
+                  {!running && (
+                    <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileUp className="w-3.5 h-3.5" />
+                        选择本地弹幕文件
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadSampleFile()}
+                        className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                      >
+                        加载《兰香如故》示例（1922 条）
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
           ) : (
             <>
               {/* Result Navigation & Download Toolbar */}
@@ -1019,6 +2406,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   {(
                     [
                       ['report', '审核报告'],
+                      ...(sourcePayload && dossier ? ([['dossier', '核实档案与简介']] as Array<[ResultTab, string]>) : []),
                       ['events', `观影事件 (${report.moments.length})`],
                       ['audit', `审核明细 (${report.complianceAuditLogs.length})`],
                       ['comments', `弹幕列表 (${report.finalComments.length})`],
@@ -1028,7 +2416,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       key={id}
                       type="button"
                       onClick={() => setResultTab(id)}
-                      className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                      className={`px-2.5 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
                         resultTab === id
                           ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium shadow-xs'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -1078,7 +2466,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
               </div>
 
               {/* Search / Filter Bar for Table Tabs */}
-              {resultTab !== 'report' && (
+              {resultTab !== 'report' && resultTab !== 'dossier' && (
                 <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2.5 shrink-0">
                   <div className="relative w-56">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1096,13 +2484,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       value={sourceFilter}
                       onChange={(e) =>
                         setSourceFilter(
-                          e.target.value as 'all' | 'ai' | 'template' | 'original'
+                          e.target.value as 'all' | 'ai' | 'meme' | 'template' | 'original'
                         )
                       }
                       className="h-8 px-2 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
                     >
                       <option value="all">全部来源 ({report.finalComments.length})</option>
                       <option value="ai">仅 AI 原创 ({report.sourceBreakdown.ai})</option>
+                      <option value="meme">仅热梗直留 ({report.sourceBreakdown.meme ?? 0})</option>
                       <option value="template">仅模板池 ({report.sourceBreakdown.template})</option>
                       <option value="original">仅原句保底 ({report.sourceBreakdown.original})</option>
                     </select>
@@ -1134,11 +2523,15 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                             | 'platform_term'
                             | 'iptv_noncompliant'
                             | 'stage4_gate'
+                            | 'stage5_llm_audit'
                         )
                       }
                       className="h-8 px-2 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
                     >
                       <option value="all">全部审核明细 ({report.complianceAuditLogs.length})</option>
+                      <option value="stage5_llm_audit">
+                        大模型终审清理 (剔除 {report.stepStats.s135LlmAuditRemoved ?? 0} / 纠错 {report.stepStats.s135LlmAuditFixed ?? 0})
+                      </option>
                       <option value="preclean">
                         第一步符号预清理 ({report.stepStats.s01PreCleanedSymbols ?? report.stepStats.s02LikeStripped})
                       </option>
@@ -1157,9 +2550,180 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
               )}
 
               {/* Tab Content Body */}
+              {resultTab === 'dossier' && sourcePayload && dossier ? (
+                <MediaDossierWorkbench
+                  rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
+                  rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
+                  itemCount={sourcePayload.items.length}
+                  durationSec={
+                    sourcePayload.videoDuration ||
+                    (sourcePayload.items.length > 0
+                      ? sourcePayload.items[sourcePayload.items.length - 1].time
+                      : 0)
+                  }
+                  targetPerMinute={cleaningConfig.targetPerMinute}
+                  dossier={dossier}
+                  danmakuCandidates={danmakuCandidates}
+                  customGenreTags={customGenreTags}
+                  autoDraftEnabled={autoDraftEnabled}
+                  loadingMedia={loadingMedia}
+                  draftingAi={draftingAi}
+                  canUseLlm={canUseLlmNow}
+                  running={running}
+                  hasExistingReport={true}
+                  onChangeDossier={(updater) =>
+                    setDossier((prev) => (prev ? updater(prev) : prev))
+                  }
+                  onAddCustomGenreTags={addCustomGenreTags}
+                  onToggleAutoDraft={(enabled) =>
+                    patchCleaning({ autoDraftEpisodeDossier: enabled })
+                  }
+                  onRelookup={(q) => void handleRelookupMedia(q)}
+                  onDraftWithAi={() => void handleDraftDossierWithAi()}
+                  onResetDossier={handleResetDossier}
+                  onStartCleaning={() => void handleRunCleaning(false)}
+                  onOpenLocalFile={() => fileInputRef.current?.click()}
+                />
+              ) : (
               <div className="flex-1 overflow-y-auto">
                 {resultTab === 'report' && (
                   <div className="p-5 space-y-6">
+                    {/* 0. Verified Media Profile Card (Live Searched / User Verified Synopsis, Episode & Keywords) */}
+                    {(report.strategyAnalysis.mediaProfile?.matched ||
+                      report.strategyAnalysis.showBackgroundBrief ||
+                      report.strategyAnalysis.episodeSynopsis) && (
+                      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 p-4 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-900 dark:text-slate-100">
+                            <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                            <span className="font-semibold text-sm">
+                              《{report.strategyAnalysis.mediaProfile?.matchedTitle || report.title}》
+                            </span>
+                            {report.strategyAnalysis.mediaProfile?.year && (
+                              <span className="font-mono tabular-nums text-slate-500">
+                                {report.strategyAnalysis.mediaProfile.year}
+                              </span>
+                            )}
+                            {report.strategyAnalysis.mediaProfile?.countries?.length ? (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  {report.strategyAnalysis.mediaProfile.countries.join(' / ')}
+                                </span>
+                              </>
+                            ) : null}
+                            {report.strategyAnalysis.mediaProfile?.genres?.length ? (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className="text-blue-700 dark:text-blue-300 font-medium">
+                                  {report.strategyAnalysis.mediaProfile.genres.join(' / ')}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
+
+                          <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                            {report.strategyAnalysis.mediaProfile?.userVerified && (
+                              <span className="text-blue-600 dark:text-blue-400 font-medium">
+                                工作台人工核实
+                              </span>
+                            )}
+                            {report.strategyAnalysis.mediaProfile?.sources?.length ? (
+                              <span>
+                                来源：{report.strategyAnalysis.mediaProfile.sources.join(' · ')}
+                              </span>
+                            ) : null}
+                            {sourcePayload && dossier && (
+                              <button
+                                type="button"
+                                onClick={() => setResultTab('dossier')}
+                                className="text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                              >
+                                修改档案并重跑
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {report.strategyAnalysis.mediaProfile?.settingNotes && (
+                          <div className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                            <span className="font-medium text-slate-500">背景设定：</span>
+                            {report.strategyAnalysis.mediaProfile.settingNotes}
+                          </div>
+                        )}
+
+                        {report.strategyAnalysis.showBackgroundBrief && (
+                          <div className="text-slate-800 dark:text-slate-200 leading-relaxed">
+                            <span className="font-medium text-blue-700 dark:text-blue-300">
+                              AI 提炼语境摘要：
+                            </span>
+                            {report.strategyAnalysis.showBackgroundBrief}
+                          </div>
+                        )}
+
+                        {report.strategyAnalysis.episodeSynopsis && (
+                          <div className="text-slate-800 dark:text-slate-200 leading-relaxed">
+                            <span className="font-medium text-slate-500">当集简介：</span>
+                            {report.strategyAnalysis.episodeSynopsis}
+                          </div>
+                        )}
+
+                        {report.strategyAnalysis.mediaProfile?.actors?.length ? (
+                          <div className="text-slate-600 dark:text-slate-400">
+                            <span className="font-medium text-slate-500">主创 / 主演：</span>
+                            {report.strategyAnalysis.mediaProfile.actors.slice(0, 12).join('、')}
+                          </div>
+                        ) : null}
+
+                        {report.strategyAnalysis.verifiedKeywords?.length ? (
+                          <div className="text-slate-600 dark:text-slate-400">
+                            <span className="font-medium text-slate-500">已核实关键词：</span>
+                            {report.strategyAnalysis.verifiedKeywords.join(' · ')}
+                          </div>
+                        ) : null}
+
+                        {report.strategyAnalysis.promptPlaybook && (
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 border-t border-slate-200/80 dark:border-slate-800 pt-2 space-y-1">
+                            <div className="font-medium text-slate-700 dark:text-slate-300">
+                              本集定向清洗策略简报：
+                            </div>
+                            {report.strategyAnalysis.promptPlaybook.toneGuidance && (
+                              <div>
+                                <span className="text-slate-500">语境与改写提醒：</span>
+                                {report.strategyAnalysis.promptPlaybook.toneGuidance}
+                              </div>
+                            )}
+                            {report.strategyAnalysis.promptPlaybook.typoPairs.length > 0 && (
+                              <div>
+                                <span className="text-slate-500">本剧专名纠偏：</span>
+                                {report.strategyAnalysis.promptPlaybook.typoPairs
+                                  .map((p) => `${p.wrong}→${p.right}`)
+                                  .join('、')}
+                              </div>
+                            )}
+                            {report.strategyAnalysis.promptPlaybook.plotSafeExemptions.length > 0 && (
+                              <div>
+                                <span className="text-slate-500">剧情安全豁免词：</span>
+                                {report.strategyAnalysis.promptPlaybook.plotSafeExemptions.join('、')}
+                              </div>
+                            )}
+                            {report.strategyAnalysis.promptPlaybook.memeAndCrossoverNotes && (
+                              <div>
+                                <span className="text-slate-500">本剧热梗 / 联动提示：</span>
+                                {report.strategyAnalysis.promptPlaybook.memeAndCrossoverNotes}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {report.strategyAnalysis.mediaProfile?.synopsis && (
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed border-t border-slate-200/80 dark:border-slate-800 pt-2">
+                            {report.strategyAnalysis.mediaProfile.synopsis}
+                          </p>
+                        )}
+                      </section>
+                    )}
+
                     {/* A. 14-Step Processing Overview (Modeled after Reference Screenshot 1) */}
                     <section className="space-y-3">
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -1292,13 +2856,13 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                           </div>
                         </div>
 
-                        {/* Row 4: 检查把关 (12-14) */}
+                        {/* Row 4: 检查把关 (12-15) */}
                         <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
                           <div className="md:col-span-2 rounded-lg bg-emerald-600 text-white px-3 py-2.5 flex flex-col justify-center">
                             <div className="font-semibold">第四步 检查把关</div>
-                            <div className="text-[11px] text-emerald-100">3 阶段</div>
+                            <div className="text-[11px] text-emerald-100">4 阶段</div>
                           </div>
-                          <div className="md:col-span-10 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="md:col-span-10 grid grid-cols-1 sm:grid-cols-4 gap-2">
                             <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 p-2.5">
                               <div className="font-semibold text-slate-900 dark:text-slate-100">
                                 <span className="text-emerald-600 mr-1 font-mono">12</span>机器检查
@@ -1315,9 +2879,19 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                                 为 {report.stepStats.s13ReplenishedGroups} 组补足 {report.stepStats.s13ReplenishedCount} 条
                               </div>
                             </div>
+                            <div className="rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/60 dark:bg-purple-950/20 p-2.5">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                <span className="text-purple-600 mr-1 font-mono">14</span>大模型终审
+                              </div>
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-1">
+                                {(report.stepStats.s135LlmAuditChecked ?? 0) > 0
+                                  ? `审 ${report.stepStats.s135LlmAuditChecked} · 删 ${report.stepStats.s135LlmAuditRemoved ?? 0} · 改 ${report.stepStats.s135LlmAuditFixed ?? 0}`
+                                  : '离线/未启用'}
+                              </div>
+                            </div>
                             <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 p-2.5">
                               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                <span className="text-emerald-600 mr-1 font-mono">14</span>排入时间轴
+                                <span className="text-emerald-600 mr-1 font-mono">15</span>排入时间轴
                               </div>
                               <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-1">
                                 {report.stepStats.s14FinalOnScreen} 条上屏（{report.actualPerMinute} 条/分）
@@ -1366,10 +2940,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40">
                         <div className="text-[11px] text-slate-500">成片来源构成</div>
                         <div className="mt-1 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                          AI {report.sourceBreakdown.ai} · 模板 {report.sourceBreakdown.template}
+                          AI {report.sourceBreakdown.ai} · 热梗 {report.sourceBreakdown.meme ?? 0}
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                          原句保底 {report.sourceBreakdown.original} · LLM {report.usage.llmRequests} 次
+                          模板 {report.sourceBreakdown.template} · 保底 {report.sourceBreakdown.original} · LLM {report.usage.llmRequests} 次
                         </div>
                       </div>
                     </section>
@@ -1640,8 +3214,22 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                                   <td className="py-2.5 pr-3 align-top text-slate-900 dark:text-slate-100 space-y-1">
                                     {m.generated.slice(0, 4).map((g) => (
                                       <div key={g.id}>
-                                        <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400 mr-1.5">
-                                          [{g.source === 'ai' ? 'AI' : g.source === 'template' ? '模板' : '原句'}]
+                                        <span
+                                          className={
+                                            g.source === 'meme'
+                                              ? 'font-mono text-[10px] text-purple-600 dark:text-purple-400 mr-1.5'
+                                              : 'font-mono text-[10px] text-blue-600 dark:text-blue-400 mr-1.5'
+                                          }
+                                        >
+                                          [
+                                          {g.source === 'ai'
+                                            ? 'AI'
+                                            : g.source === 'meme'
+                                              ? '热梗'
+                                              : g.source === 'template'
+                                                ? '模板'
+                                                : '原句'}
+                                          ]
                                         </span>
                                         {g.text}
                                       </div>
@@ -1658,7 +3246,34 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
                 {resultTab === 'events' && (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {filteredMoments.slice(0, 250).map((m) => (
+                    {(() => {
+                      const activeA = report.moments.filter((m) => m.tier === 'A' && m.generated.length > 0);
+                      const activeB = report.moments.filter((m) => m.tier === 'B' && m.generated.length > 0);
+                      const activeC = report.moments.filter((m) => m.tier === 'C' && m.generated.length > 0);
+                      const cntA = activeA.reduce((s, m) => s + m.generated.length, 0);
+                      const cntB = activeB.reduce((s, m) => s + m.generated.length, 0);
+                      const cntC = activeC.reduce((s, m) => s + m.generated.length, 0);
+                      return (
+                        <div className="px-5 py-2.5 bg-slate-50/70 dark:bg-slate-900/40 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          <span className="font-sans font-medium text-slate-700 dark:text-slate-300">
+                            实际入选事件：共 {activeA.length + activeB.length + activeC.length} 个
+                          </span>
+                          <span className="text-blue-600 dark:text-blue-400">
+                            A 级 {activeA.length} 事件（{cntA} 条）
+                          </span>
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            B 级 {activeB.length} 事件（{cntB} 条）
+                          </span>
+                          <span className="text-amber-600 dark:text-amber-400">
+                            C 级 {activeC.length} 事件（{cntC} 条）
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {[...filteredMoments]
+                      .sort((a, b) => (b.generated.length > 0 ? 1 : 0) - (a.generated.length > 0 ? 1 : 0) || a.centerTime - b.centerTime)
+                      .slice(0, 250)
+                      .map((m) => (
                       <div key={m.id} className="px-5 py-3.5 space-y-2 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2 font-mono tabular-nums">
@@ -1669,7 +3284,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               className={
                                 m.tier === 'A'
                                   ? 'text-blue-600 dark:text-blue-400 font-semibold'
-                                  : 'text-slate-500'
+                                  : m.tier === 'B'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                    : 'text-amber-600 dark:text-amber-400 font-semibold'
                               }
                             >
                               {m.tier} 级
@@ -1713,13 +3330,27 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               原创上屏弹幕（{m.generated.length} 条）：
                             </div>
                             {m.generated.length === 0 ? (
-                              <div className="text-slate-400">（该低频瞬间已裁剪）</div>
+                              <div className="text-slate-400">（{m.tierReason || '未入选本轮密度配额'}）</div>
                             ) : (
                               m.generated.map((g, i) => (
                                 <div key={g.id}>
                                   {i + 1}. {g.text}{' '}
-                                  <span className="text-slate-400 font-mono">
-                                    [{g.source === 'ai' ? 'AI' : g.source === 'template' ? '模板' : '原句'}]
+                                  <span
+                                    className={
+                                      g.source === 'meme'
+                                        ? 'text-purple-600 dark:text-purple-400 font-mono'
+                                        : 'text-slate-400 font-mono'
+                                    }
+                                  >
+                                    [
+                                    {g.source === 'ai'
+                                      ? 'AI'
+                                      : g.source === 'meme'
+                                        ? '热梗'
+                                        : g.source === 'template'
+                                          ? '模板'
+                                          : '原句'}
+                                    ]
                                   </span>
                                 </div>
                               ))
@@ -1760,11 +3391,13 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                             <td className="py-2 align-top whitespace-nowrap">
                               <span
                                 className={
-                                  log.stage === 'stage1_like_strip'
-                                    ? 'text-blue-600 dark:text-blue-400 font-medium'
-                                    : log.stage === 'stage1_filter'
-                                      ? 'text-red-600 dark:text-red-400 font-medium'
-                                      : 'text-orange-600 dark:text-orange-400 font-medium'
+                                  log.stage === 'stage5_llm_audit'
+                                    ? 'text-purple-600 dark:text-purple-400 font-medium'
+                                    : log.stage === 'stage1_like_strip'
+                                      ? 'text-blue-600 dark:text-blue-400 font-medium'
+                                      : log.stage === 'stage1_filter'
+                                        ? 'text-red-600 dark:text-red-400 font-medium'
+                                        : 'text-orange-600 dark:text-orange-400 font-medium'
                                 }
                               >
                                 {auditCategoryLabel(log.category)}
@@ -1776,7 +3409,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               </div>
                               {log.cleanedText && (
                                 <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
-                                  → 剥离后：{log.cleanedText}
+                                  → {log.category === 'llm_audit_fixed' ? '修正后' : '剥离后'}：{log.cleanedText}
                                 </div>
                               )}
                             </td>
@@ -1824,16 +3457,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               className={
                                 rec.source === 'ai'
                                   ? 'text-blue-600 dark:text-blue-400 font-medium'
-                                  : rec.source === 'template'
-                                    ? 'text-slate-600 dark:text-slate-400'
-                                    : 'text-amber-600 dark:text-amber-400'
+                                  : rec.source === 'meme'
+                                    ? 'text-purple-600 dark:text-purple-400 font-medium'
+                                    : rec.source === 'template'
+                                      ? 'text-slate-600 dark:text-slate-400'
+                                      : 'text-amber-600 dark:text-amber-400'
                               }
                             >
                               {rec.source === 'ai'
                                 ? 'AI 原创'
-                                : rec.source === 'template'
-                                  ? '模板池'
-                                  : '原句保底'}
+                                : rec.source === 'meme'
+                                  ? '热梗直留'
+                                  : rec.source === 'template'
+                                    ? '模板池'
+                                    : '原句保底'}
                             </span>
                           </td>
                           <td className="py-2 pr-4 text-slate-500 dark:text-slate-400 hidden md:table-cell align-top">
@@ -1848,6 +3485,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   </table>
                 )}
               </div>
+              )}
             </>
           )}
         </div>

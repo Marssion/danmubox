@@ -1049,6 +1049,675 @@ async function startServer() {
     }
   });
 
+  // ============================================================
+  // Live Media Metadata Lookup (/api/media-lookup)
+  // Searches Douban, Wikipedia ZH, Baidu Baike & Bangumi to fetch real synopsis,
+  // genres, country/region, cast & year BEFORE LLM cleaning (no blind guessing!)
+  // ============================================================
+  interface ServerMediaProfile {
+    matched: boolean;
+    queryTitle: string;
+    matchedTitle: string;
+    originalTitle?: string;
+    year?: string;
+    mediaType?: 'tv' | 'movie' | 'anime' | 'unknown';
+    countries: string[];
+    genres: string[];
+    directors: string[];
+    actors: string[];
+    episodesCount?: number;
+    synopsis: string;
+    wikiExtract?: string;
+    cardSubtitle?: string;
+    episodeNumber?: number;
+    episodeTitle?: string;
+    episodeSynopsis?: string;
+    settingNotes?: string;
+    keywords?: string[];
+    sources: string[];
+    fetchedAt: number;
+  }
+
+  const mediaLookupCache = new Map<string, { expiresAt: number; data: ServerMediaProfile }>();
+
+  function parseEpisodeInfo(rawTitle: string, rawEpisode?: string): {
+    episodeNumber?: number;
+    episodeHeadline?: string;
+  } {
+    const epStr = String(rawEpisode || '').trim();
+    const combined = `${epStr} ${rawTitle || ''}`;
+    let episodeNumber: number | undefined;
+    const numMatch =
+      epStr.match(/第\s*(\d{1,4})\s*[集话期幕]/i) ||
+      epStr.match(/[Ss]\d{1,2}[Ee](\d{1,4})/) ||
+      epStr.match(/\b[Ee][Pp]?\.?\s*(\d{1,4})\b/) ||
+      combined.match(/第\s*(\d{1,4})\s*[集话期幕]/i);
+    if (numMatch) {
+      const n = Number(numMatch[1]);
+      if (Number.isFinite(n) && n > 0) episodeNumber = n;
+    }
+
+    // Extract descriptive episode headline after "第X集 ..." if present (e.g. "第1集 天降1428万拆迁款！蒋欣李光洁叔嫂斗心眼")
+    let episodeHeadline = '';
+    const cleanedEp = epStr
+      .replace(/^【(?:qq|iqiyi|youku|bili|mgtv|tencent|imgo)】\s*/i, '')
+      .replace(/\s*\(\d+\)\s*$/, '')
+      .trim();
+    const afterNum = cleanedEp.match(/第\s*\d{1,4}\s*[集话期幕]\s*[:：\-—·\s]*(.+)$/);
+    if (afterNum && afterNum[1]) {
+      const h = afterNum[1].trim();
+      if (h.length >= 2 && !/^(正片|预告|花絮|彩蛋|纯享|加更|clean|cleaned)$/i.test(h)) {
+        episodeHeadline = h;
+      }
+    }
+    return { episodeNumber, episodeHeadline: episodeHeadline || undefined };
+  }
+
+  function extractInitialMediaKeywords(params: {
+    matchedTitle: string;
+    actors: string[];
+    genres: string[];
+    synopsis: string;
+    episodeHeadline?: string;
+    episodeSynopsis?: string;
+  }): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (w: string) => {
+      const s = w.trim();
+      if (s.length < 2 || s.length > 14 || seen.has(s)) return;
+      seen.add(s);
+      out.push(s);
+    };
+
+    if (params.matchedTitle) push(params.matchedTitle);
+    for (const a of params.actors.slice(0, 10)) push(a);
+
+    // Extract quoted titles/terms from synopsis & episode synopsis
+    const textBlob = `${params.synopsis || ''} ${params.episodeHeadline || ''} ${params.episodeSynopsis || ''}`;
+    const quoted = textBlob.match(/[《“"「]([^《》“”"「」]{2,12})[》”"」]/g) || [];
+    for (const q of quoted) {
+      push(q.replace(/[《》“”"「」]/g, ''));
+    }
+
+    // Extract actor-character pairings like "XXX（YYY饰）" or "XXX饰演YYY"
+    const roleMatches = textBlob.matchAll(/([\u4e00-\u9fa5]{2,5})\s*[（(][\u4e00-\u9fa5]{2,5}\s*饰[演]?[）)]/g);
+    for (const m of roleMatches) {
+      if (m[1]) push(m[1]);
+    }
+    const roleMatches2 = textBlob.matchAll(/饰[演]?\s*([\u4e00-\u9fa5]{2,5})/g);
+    for (const m of roleMatches2) {
+      if (m[1]) push(m[1]);
+    }
+
+    return out.slice(0, 24);
+  }
+
+  function buildSettingNotes(profile: {
+    year?: string;
+    countries: string[];
+    genres: string[];
+    mediaType?: 'tv' | 'movie' | 'anime' | 'unknown';
+    cardSubtitle?: string;
+  }): string {
+    const parts: string[] = [];
+    if (profile.year) parts.push(`${profile.year}年`);
+    if (profile.countries.length > 0) parts.push(profile.countries.join('/'));
+    if (profile.genres.length > 0) parts.push(profile.genres.join('/'));
+    const typeLabel =
+      profile.mediaType === 'anime'
+        ? '动画/番剧'
+        : profile.mediaType === 'movie'
+          ? '电影'
+          : profile.mediaType === 'tv'
+            ? '剧集'
+            : '';
+    if (typeLabel && !profile.genres.some((g) => g.includes('动画'))) {
+      parts.push(typeLabel);
+    }
+    const isKoreanOrWesternCostume =
+      profile.countries.some((c) => /韩国|日本|美国|英国|法国|欧美/.test(c)) &&
+      profile.genres.some((g) => /古装|宫廷|奇幻/.test(g));
+    const base = parts.join(' · ');
+    if (isKoreanOrWesternCostume) {
+      return `${base}（非中式古装，注意贴合原剧地区与宫廷/奇幻语境）`;
+    }
+    return base || profile.cardSubtitle || '';
+  }
+
+  function parseCleanMediaQuery(rawTitle: string, rawEpisode?: string): {
+    query: string;
+    year?: string;
+    hintType?: 'tv' | 'movie' | 'anime';
+  } {
+    const combined = `${rawTitle || ''} ${rawEpisode || ''}`;
+    const yearMatch = combined.match(/(?:^|[^\d])(19\d{2}|20[0-3]\d)(?:[^\d]|$)/);
+    const year = yearMatch ? yearMatch[1] : undefined;
+
+    let hintType: 'tv' | 'movie' | 'anime' | undefined;
+    if (/(动漫|动画|国漫|日漫|番剧|2D动漫|3D动漫|OVA|第\d+话)/i.test(combined)) {
+      hintType = 'anime';
+    } else if (/(电影|大电影|剧场版|\bmovie\b)/i.test(combined)) {
+      hintType = 'movie';
+    } else if (/(电视剧|国产剧|韩剧|日剧|美剧|泰剧|网剧|短剧|第\d+集)/i.test(combined)) {
+      hintType = 'tv';
+    }
+
+    let q = (rawTitle || '')
+      .replace(/\.json$|\.xml$|\.ass$/i, '')
+      .replace(/from\s+[a-z0-9_-]+.*$/i, '')
+      .replace(/\s*[-–—]\s*【(?:qq|iqiyi|youku|bili|mgtv|tencent|imgo)】.*$/i, '')
+      .replace(/[（(]\s*(?:19\d{2}|20[0-3]\d)\s*[）)]/g, ' ')
+      .replace(/[【\[][^】\]]*[】\]]/g, ' ')
+      .replace(/\s*第[一二三四五六七八九十百\d]+[集话期幕].*$/g, ' ')
+      .replace(/\s*[Ss]\d{1,2}[Ee]\d{1,3}.*$/g, ' ')
+      .replace(/\s*(?:clean|cleaned|raw|iptv|danmu|弹幕).*$/i, '')
+      .replace(/[_\s]+/g, ' ')
+      .trim();
+
+    // If title still contains a separator with episode details (e.g. "多喜一家人 - 第1集 ..."), keep left side
+    if (q.includes(' - ')) {
+      q = q.split(' - ')[0].trim();
+    }
+    return { query: q || (rawTitle || '').trim(), year, hintType };
+  }
+
+  async function lookupFromDouban(
+    query: string,
+    year?: string,
+    hintType?: 'tv' | 'movie' | 'anime'
+  ): Promise<(Partial<ServerMediaProfile> & { doubanId?: string }) | null> {
+    try {
+      const suggestUrl = `https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(query)}`;
+      const sRes = await fetch(suggestUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Referer: 'https://movie.douban.com/',
+        },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!sRes.ok) return null;
+      const items = (await sRes.json()) as Array<{
+        id?: string;
+        title?: string;
+        sub_title?: string;
+        year?: string;
+        episode?: string;
+        type?: string;
+      }>;
+      if (!Array.isArray(items) || items.length === 0) return null;
+
+      const norm = (s: string) => s.toLowerCase().replace(/[\s·:：\-—《》()（）]/g, '');
+      const nQuery = norm(query);
+
+      const scored = items
+        .filter((it) => it.id && it.title)
+        .map((it) => {
+          let score = 0;
+          const nTitle = norm(it.title || '');
+          if (nTitle === nQuery) score += 100;
+          else if (nTitle.startsWith(nQuery) || nQuery.startsWith(nTitle)) score += 60;
+          else if (nTitle.includes(nQuery) || nQuery.includes(nTitle)) score += 35;
+
+          if (year && it.year === year) score += 45;
+          else if (year && it.year && Math.abs(Number(it.year) - Number(year)) <= 1) score += 18;
+
+          const hasEp = Boolean(it.episode && Number(it.episode) > 0);
+          if (hintType === 'tv' && hasEp) score += 20;
+          if (hintType === 'movie' && !hasEp) score += 20;
+          if (hintType === 'anime' && hasEp) score += 12;
+          return { it, score, hasEp };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      interface DoubanDetailPayload {
+        title?: string;
+        original_title?: string;
+        year?: string;
+        type?: string;
+        subtype?: string;
+        genres?: string[];
+        countries?: string[];
+        episodes_count?: number;
+        card_subtitle?: string;
+        intro?: string;
+        actors?: Array<{ name?: string }>;
+        directors?: Array<{ name?: string }>;
+      }
+
+      const fetchDoubanDetail = async (
+        id: string,
+        hasEp: boolean
+      ): Promise<DoubanDetailPayload | null> => {
+        const endpoints = hasEp
+          ? [
+              `https://m.douban.com/rexxar/api/v2/tv/${id}`,
+              `https://m.douban.com/rexxar/api/v2/movie/${id}`,
+            ]
+          : [
+              `https://m.douban.com/rexxar/api/v2/movie/${id}`,
+              `https://m.douban.com/rexxar/api/v2/tv/${id}`,
+            ];
+
+        for (const ep of endpoints) {
+          try {
+            const dRes = await fetch(ep, {
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+                Referer: `https://m.douban.com/movie/subject/${id}/`,
+              },
+              signal: AbortSignal.timeout(5500),
+            });
+            if (!dRes.ok) continue;
+            const json = (await dRes.json()) as DoubanDetailPayload;
+            if (json && json.title) {
+              return json;
+            }
+          } catch {
+            // try fallback endpoint
+          }
+        }
+        return null;
+      };
+
+      const candidates = scored.filter((c) => c.score >= 25).slice(0, hintType === 'anime' ? 4 : 1);
+      if (candidates.length === 0) return null;
+
+      let chosen = candidates[0];
+      let detail: DoubanDetailPayload | null = null;
+
+      if (hintType === 'anime' && candidates.length > 1) {
+        const fetchedList = await Promise.all(
+          candidates.map(async (c) => ({
+            candidate: c,
+            detail: await fetchDoubanDetail(c.it.id!, c.hasEp),
+          }))
+        );
+        const animeMatch = fetchedList.find(
+          (item) =>
+            item.detail &&
+            Array.isArray(item.detail.genres) &&
+            item.detail.genres.some((g) => /动画|动漫/.test(g))
+        );
+        if (animeMatch) {
+          chosen = animeMatch.candidate;
+          detail = animeMatch.detail;
+        } else {
+          chosen = fetchedList[0].candidate;
+          detail = fetchedList[0].detail;
+        }
+      } else {
+        detail = await fetchDoubanDetail(chosen.it.id!, chosen.hasEp);
+      }
+
+      if (!detail) {
+        return {
+          doubanId: chosen.it.id,
+          matchedTitle: chosen.it.title,
+          originalTitle: chosen.it.sub_title,
+          year: chosen.it.year,
+          episodesCount: chosen.it.episode ? Number(chosen.it.episode) : undefined,
+          sources: ['豆瓣影视'],
+        };
+      }
+
+      const genres = Array.isArray(detail.genres) ? detail.genres.filter(Boolean) : [];
+      const countries = Array.isArray(detail.countries) ? detail.countries.filter(Boolean) : [];
+      const actors = Array.isArray(detail.actors)
+        ? detail.actors.map((a) => String(a?.name || '').trim()).filter(Boolean).slice(0, 12)
+        : [];
+      const directors = Array.isArray(detail.directors)
+        ? detail.directors.map((d) => String(d?.name || '').trim()).filter(Boolean).slice(0, 4)
+        : [];
+      const isAnime = genres.some((g) => /动画|动漫/.test(g));
+      const mediaType: ServerMediaProfile['mediaType'] = isAnime
+        ? 'anime'
+        : detail.type === 'tv' || detail.subtype === 'tv' || (detail.episodes_count || 0) > 1
+          ? 'tv'
+          : detail.type === 'movie'
+            ? 'movie'
+            : 'unknown';
+
+      return {
+        doubanId: chosen.it.id,
+        matchedTitle: detail.title || chosen.it.title,
+        originalTitle: detail.original_title || chosen.it.sub_title || undefined,
+        year: detail.year || chosen.it.year || undefined,
+        mediaType,
+        countries,
+        genres,
+        directors,
+        actors,
+        episodesCount: detail.episodes_count || (chosen.it.episode ? Number(chosen.it.episode) : undefined),
+        synopsis: String(detail.intro || '').replace(/\s+/g, ' ').trim().slice(0, 800),
+        cardSubtitle: detail.card_subtitle || undefined,
+        sources: ['豆瓣影视'],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function lookupFromWikipediaZh(
+    query: string,
+    hintType?: ServerMediaProfile['mediaType']
+  ): Promise<{ title?: string; extract?: string } | null> {
+    try {
+      const searchQuery = hintType === 'anime' ? `${query} 动画` : query;
+      const searchUrl = `https://zh.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQuery)}&format=json&srlimit=4&variant=zh-cn`;
+      const sRes = await fetch(searchUrl, {
+        headers: { 'User-Agent': 'DanmuBoxMediaLookup/1.0 (https://danmubox.app)' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!sRes.ok) return null;
+      const sJson = (await sRes.json()) as {
+        query?: { search?: Array<{ pageid: number; title: string; snippet?: string }> };
+      };
+      const hits = sJson?.query?.search || [];
+      if (hits.length === 0) return null;
+
+      const norm = (s: string) => s.toLowerCase().replace(/[\s·:：\-—《》()（）]/g, '');
+      const nq = norm(query);
+      const titleMatches = (t: string) => {
+        const nt = norm(t);
+        return Boolean(nt && nq && (nt === nq || nt.includes(nq) || (nt.length >= 2 && nq.includes(nt))));
+      };
+      const best =
+        (hintType === 'anime'
+          ? hits.find(
+              (h) =>
+                titleMatches(h.title) &&
+                /(动画|动漫|番剧)/.test(`${h.title} ${h.snippet || ''}`)
+            )
+          : undefined) ||
+        hits.find((h) => norm(h.title) === nq) ||
+        hits.find((h) => titleMatches(h.title));
+      if (!best) return null;
+
+      const extUrl = `https://zh.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&pageids=${best.pageid}&format=json&variant=zh-cn`;
+      const eRes = await fetch(extUrl, {
+        headers: { 'User-Agent': 'DanmuBoxMediaLookup/1.0 (https://danmubox.app)' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!eRes.ok) return null;
+      const eJson = (await eRes.json()) as {
+        query?: { pages?: Record<string, { title?: string; extract?: string }> };
+      };
+      const page = Object.values(eJson?.query?.pages || {})[0];
+      const extract = String(page?.extract || '').replace(/\s+/g, ' ').trim();
+      if (!extract || extract.length < 20) return null;
+      return { title: page?.title || best.title, extract: extract.slice(0, 500) };
+    } catch {
+      return null;
+    }
+  }
+
+  async function lookupFromBaiduBaike(query: string): Promise<{
+    title?: string;
+    desc?: string;
+    abstract?: string;
+  } | null> {
+    try {
+      const url = `https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json&appid=379020&bk_key=${encodeURIComponent(query)}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; DanmuBox/1.0)' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        errno?: number;
+        title?: string;
+        desc?: string;
+        abstract?: string;
+      };
+      if (data.errno || (!data.abstract && !data.desc)) return null;
+      return {
+        title: data.title,
+        desc: data.desc,
+        abstract: String(data.abstract || '').replace(/\s+/g, ' ').trim().slice(0, 550),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function lookupFromBangumi(
+    query: string,
+    episodeNumber?: number
+  ): Promise<(Partial<ServerMediaProfile> & { bgmId?: number }) | null> {
+    try {
+      const url = `https://api.bgm.tv/search/subject/${encodeURIComponent(query)}?type=2&responseGroup=large&max_results=3`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'DanmuBoxMediaLookup/1.0 (https://danmubox.app)' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        list?: Array<{
+          id?: number;
+          name?: string;
+          name_cn?: string;
+          summary?: string;
+          air_date?: string;
+          eps_count?: number;
+        }>;
+      };
+      const first = data?.list?.[0];
+      if (!first || !first.summary) return null;
+
+      let episodeTitle: string | undefined;
+      let episodeSynopsis: string | undefined;
+      if (first.id && episodeNumber && episodeNumber > 0) {
+        try {
+          const offset = Math.max(0, episodeNumber - 1);
+          const epRes = await fetch(
+            `https://api.bgm.tv/v0/episodes?subject_id=${first.id}&type=0&limit=5&offset=${offset}`,
+            {
+              headers: { 'User-Agent': 'DanmuBoxMediaLookup/1.0 (https://danmubox.app)' },
+              signal: AbortSignal.timeout(3500),
+            }
+          );
+          if (epRes.ok) {
+            const epJson = (await epRes.json()) as {
+              data?: Array<{ ep?: number; sort?: number; name?: string; name_cn?: string; desc?: string }>;
+            };
+            const matchedEp =
+              epJson.data?.find((e) => e.ep === episodeNumber || e.sort === episodeNumber) ||
+              epJson.data?.[0];
+            if (matchedEp) {
+              const t = (matchedEp.name_cn || matchedEp.name || '').trim();
+              if (t) episodeTitle = t;
+              const d = String(matchedEp.desc || '').replace(/\s+/g, ' ').trim();
+              if (d.length >= 8) episodeSynopsis = d.slice(0, 450);
+            }
+          }
+        } catch {
+          // ignore episode lookup errors
+        }
+      }
+
+      return {
+        bgmId: first.id,
+        matchedTitle: first.name_cn || first.name || query,
+        originalTitle: first.name !== first.name_cn ? first.name : undefined,
+        year: first.air_date ? first.air_date.slice(0, 4) : undefined,
+        mediaType: 'anime',
+        genres: ['动画'],
+        countries: [],
+        directors: [],
+        actors: [],
+        episodesCount: first.eps_count || undefined,
+        synopsis: String(first.summary || '').replace(/\s+/g, ' ').trim().slice(0, 650),
+        episodeTitle,
+        episodeSynopsis,
+        sources: ['Bangumi'],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  app.post('/api/media-lookup', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    try {
+      const { title, episode, forceRefresh } = (req.body || {}) as {
+        title?: string;
+        episode?: string;
+        forceRefresh?: boolean;
+      };
+      const rawTitle = String(title || '').trim();
+      if (!rawTitle) {
+        res.status(400).json({ error: '缺少影视名称 title 参数' });
+        return;
+      }
+
+      const { query, year, hintType } = parseCleanMediaQuery(rawTitle, episode);
+      const { episodeNumber, episodeHeadline } = parseEpisodeInfo(rawTitle, episode);
+      const cacheKey = `${query}|${year || ''}|${hintType || ''}|${episodeNumber || ''}|${episodeHeadline || ''}`;
+      if (!forceRefresh) {
+        const cached = mediaLookupCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          res.json({ profile: cached.data, cached: true, latencyMs: Date.now() - startedAt });
+          return;
+        }
+      }
+
+      const [douban, wiki, baike, bgm] = await Promise.all([
+        lookupFromDouban(query, year, hintType),
+        lookupFromWikipediaZh(query, hintType),
+        lookupFromBaiduBaike(query),
+        hintType === 'anime' ? lookupFromBangumi(query, episodeNumber) : Promise.resolve(null),
+      ]);
+
+      // If anime wasn't hinted but Douban missed, try Bangumi as secondary fallback
+      const bgmFallback =
+        !douban && !baike && !bgm ? await lookupFromBangumi(query, episodeNumber) : bgm;
+
+      // Prevent a live-action remake from overwriting an anime title when hintType === 'anime'
+      const doubanIsMismatchedLiveAction =
+        hintType === 'anime' &&
+        Boolean(douban) &&
+        douban?.mediaType !== 'anime' &&
+        !(douban?.genres || []).some((g) => /动画|动漫/.test(g)) &&
+        Boolean(bgmFallback || wiki);
+      const effectiveDouban = doubanIsMismatchedLiveAction ? null : douban;
+
+      const sources: string[] = [];
+      if (effectiveDouban) sources.push('豆瓣影视');
+      if (baike) sources.push('百度百科');
+      if (wiki) sources.push('维基百科');
+      if (bgmFallback) sources.push('Bangumi');
+
+      const bestSynopsis =
+        (effectiveDouban?.synopsis && effectiveDouban.synopsis.length >= 25
+          ? effectiveDouban.synopsis
+          : '') ||
+        (hintType === 'anime' && bgmFallback?.synopsis && bgmFallback.synopsis.length >= 25
+          ? bgmFallback.synopsis
+          : '') ||
+        (baike?.abstract && baike.abstract.length >= 25 ? baike.abstract : '') ||
+        (bgmFallback?.synopsis && bgmFallback.synopsis.length >= 25 ? bgmFallback.synopsis : '') ||
+        (wiki?.extract || '');
+
+      const secondaryExtract = [
+        baike?.abstract && baike.abstract !== bestSynopsis ? baike.abstract : '',
+        wiki?.extract && wiki.extract !== bestSynopsis ? wiki.extract : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 480);
+
+      const resolvedMatchedTitle =
+        effectiveDouban?.matchedTitle ||
+        (hintType === 'anime' ? bgmFallback?.matchedTitle : undefined) ||
+        baike?.title ||
+        bgmFallback?.matchedTitle ||
+        wiki?.title ||
+        query;
+      const resolvedCountries = effectiveDouban?.countries || [];
+      const resolvedGenres =
+        effectiveDouban?.genres && effectiveDouban.genres.length > 0
+          ? effectiveDouban.genres
+          : bgmFallback?.genres || [];
+      const resolvedActors = effectiveDouban?.actors || [];
+      const resolvedMediaType =
+        effectiveDouban?.mediaType || bgmFallback?.mediaType || hintType || 'unknown';
+      const resolvedYear = effectiveDouban?.year || bgmFallback?.year || year;
+
+      const resolvedEpisodeTitle =
+        episodeHeadline ||
+        bgmFallback?.episodeTitle ||
+        (episodeNumber ? `第${episodeNumber}集` : String(episode || '').trim() || undefined);
+
+      const resolvedEpisodeSynopsis =
+        bgmFallback?.episodeSynopsis ||
+        (episodeHeadline
+          ? `本集主题：${episodeHeadline}`
+          : '');
+
+      const settingNotes = buildSettingNotes({
+        year: resolvedYear,
+        countries: resolvedCountries,
+        genres: resolvedGenres,
+        mediaType: resolvedMediaType,
+        cardSubtitle: effectiveDouban?.cardSubtitle || baike?.desc,
+      });
+
+      const keywords = extractInitialMediaKeywords({
+        matchedTitle: resolvedMatchedTitle,
+        actors: resolvedActors,
+        genres: resolvedGenres,
+        synopsis: `${bestSynopsis} ${secondaryExtract}`,
+        episodeHeadline,
+        episodeSynopsis: resolvedEpisodeSynopsis,
+      });
+
+      const matched = Boolean(
+        bestSynopsis ||
+          (effectiveDouban && (effectiveDouban.genres?.length || effectiveDouban.actors?.length)) ||
+          baike ||
+          wiki ||
+          bgmFallback
+      );
+
+      const profile: ServerMediaProfile = {
+        matched,
+        queryTitle: query,
+        matchedTitle: resolvedMatchedTitle,
+        originalTitle: effectiveDouban?.originalTitle || bgmFallback?.originalTitle,
+        year: resolvedYear,
+        mediaType: resolvedMediaType,
+        countries: resolvedCountries,
+        genres: resolvedGenres,
+        directors: effectiveDouban?.directors || [],
+        actors: resolvedActors,
+        episodesCount: effectiveDouban?.episodesCount || bgmFallback?.episodesCount,
+        synopsis: bestSynopsis,
+        wikiExtract: secondaryExtract || undefined,
+        cardSubtitle: effectiveDouban?.cardSubtitle || baike?.desc || undefined,
+        episodeNumber,
+        episodeTitle: resolvedEpisodeTitle,
+        episodeSynopsis: resolvedEpisodeSynopsis || undefined,
+        settingNotes: settingNotes || undefined,
+        keywords,
+        sources,
+        fetchedAt: Date.now(),
+      };
+
+      mediaLookupCache.set(cacheKey, {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        data: profile,
+      });
+
+      res.json({ profile, cached: false, latencyMs: Date.now() - startedAt });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '影视信息检索失败';
+      res.status(500).json({ error: message, latencyMs: Date.now() - startedAt });
+    }
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

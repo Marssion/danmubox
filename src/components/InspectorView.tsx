@@ -3,6 +3,8 @@ import {
   AlertCircle,
   Download,
   FileUp,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -60,26 +62,26 @@ interface ScheduledDanmu {
 
 const IPTV_TRACK_COUNT = 3;
 const FULL_TRACK_COUNT = 8;
-const STAGE_FONT_PX = 14;
-const STAGE_TRACK_GAP_PX = 28;
-const STAGE_FONT_CSS = `500 ${STAGE_FONT_PX}px "DM Sans", "PingFang SC", "Microsoft YaHei", sans-serif`;
+// Fixed 1920x1080 TV virtual canvas so track collision & drop counts match actual TV playback regardless of browser preview size
+const TV_VIRTUAL_W = 1920;
+const TV_TRACK_GAP_PX = 56;
+const TV_TOP_MARGIN_PX = 28;
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
-function measureDanmuWidth(text: string): number {
+function measureDanmuWidth(text: string, fontPx: number): number {
   if (typeof document !== 'undefined') {
     if (!cachedMeasureCtx) {
       const canvas = document.createElement('canvas');
       cachedMeasureCtx = canvas.getContext('2d');
     }
     if (cachedMeasureCtx) {
-      cachedMeasureCtx.font = STAGE_FONT_CSS;
+      cachedMeasureCtx.font = `500 ${fontPx}px "DM Sans", "PingFang SC", "Microsoft YaHei", sans-serif`;
       return Math.ceil(cachedMeasureCtx.measureText(text).width);
     }
   }
-  // Fallback width estimation if canvas unavailable
   let w = 0;
   for (const ch of text) {
-    w += ch.charCodeAt(0) > 127 ? STAGE_FONT_PX : STAGE_FONT_PX * 0.58;
+    w += ch.charCodeAt(0) > 127 ? fontPx : fontPx * 0.58;
   }
   return Math.ceil(w);
 }
@@ -122,13 +124,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<1 | 2 | 4>(1);
   const [stageWidth, setStageWidth] = useState(560);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const stageWrapperRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const items = payload?.items || [];
 
-  // Track real pixel width of the 16:9 stage so scroll velocity & tail-gap physics are exact
+  // Track real pixel width of the 16:9 stage purely for proportional visual scaling (never alters TV collision math)
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -140,7 +144,66 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [items.length]);
+  }, [items.length, isFullscreen]);
+
+  // Keep fullscreen state synchronized with browser ESC / fullscreenchange events
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+      } else {
+        setIsFullscreen(true);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreen) {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen();
+        } else {
+          setIsFullscreen(false);
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreen]);
+
+  const handleToggleFullscreen = async () => {
+    const wrapper = stageWrapperRef.current;
+    if (isFullscreen) {
+      if (document.fullscreenElement) {
+        try {
+          await document.exitFullscreen();
+        } catch {
+          setIsFullscreen(false);
+        }
+      } else {
+        setIsFullscreen(false);
+      }
+      return;
+    }
+    if (wrapper && wrapper.requestFullscreen) {
+      try {
+        await wrapper.requestFullscreen();
+        setIsFullscreen(true);
+        return;
+      } catch {
+        // Fallback to viewport-wide overlay fullscreen (e.g. inside iframe environments)
+      }
+    }
+    setIsFullscreen(true);
+  };
+
+  // Virtual TV font size & dynamic visual scale ratio (stageWidth / 1920)
+  const tvFontPx = Math.max(28, Math.min(48, settings.assConfig.fontSize || 38));
+  const tvLaneHeightPx = Math.round(tvFontPx * 1.48);
+  const visualScale = Math.max(0.2, stageWidth / TV_VIRTUAL_W);
+  const renderFontPx = Math.max(10, Number((tvFontPx * visualScale).toFixed(1)));
+  const renderLineHeightPx = Math.max(14, Math.round(renderFontPx * 1.42));
 
   const maxDuration = useMemo(() => {
     if (payload?.videoDuration && payload.videoDuration > 0) {
@@ -236,7 +299,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     const lanes = iptvRenderMode ? IPTV_TRACK_COUNT : FULL_TRACK_COUNT;
     const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
     const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
-    const safeStageW = Math.max(320, stageWidth);
+    const safeStageW = TV_VIRTUAL_W;
 
     const scrollTracks: Array<{
       startTime: number;
@@ -330,8 +393,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         continue;
       }
 
-      // Rolling danmaku: exact physical pixel width + velocity
-      const width = measureDanmuWidth(item.text);
+      // Rolling danmaku: fixed 1920x1080 TV virtual pixel width + velocity (matches real TV drop rate)
+      const width = measureDanmuWidth(item.text, tvFontPx);
       const speed = (safeStageW + width) / scrollDur;
       const headToLeftEdgeTime = safeStageW / speed;
 
@@ -343,9 +406,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           break;
         }
         const elapsed = item.time - prev.startTime;
-        // 1. Previous comment's right tail has cleared the right edge by STAGE_TRACK_GAP_PX
+        // 1. Previous comment's right tail has cleared the right edge by TV_TRACK_GAP_PX
         const prevTailX = safeStageW + prev.width - prev.speed * elapsed;
-        const tailCleared = prevTailX <= safeStageW - STAGE_TRACK_GAP_PX;
+        const tailCleared = prevTailX <= safeStageW - TV_TRACK_GAP_PX;
         // 2. New comment's left head won't overtake previous comment's right tail before prev leaves screen
         const noCatchUp = item.time + headToLeftEdgeTime >= prev.endTime;
 
@@ -397,7 +460,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
 
     return { scheduled: out, droppedCount: dropped, trackCount: lanes };
-  }, [filteredItems, iptvRenderMode, dropOnOverflow, stageWidth, settings.assConfig]);
+  }, [filteredItems, iptvRenderMode, dropOnOverflow, tvFontPx, settings.assConfig]);
 
   // Density histogram (60 buckets)
   const densityBuckets = useMemo(() => {
@@ -415,7 +478,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     return { buckets, peak };
   }, [items, maxDuration]);
 
-  // Active scheduled comments visible at currentTime (O(log N) binary search, zero arbitrary cap)
+  // Active scheduled comments visible at currentTime (O(log N) binary search, scaled from 1920px TV canvas to current stageWidth)
   const activeStageComments = useMemo(() => {
     const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
     const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
@@ -436,15 +499,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       if (entry.startTime > currentTime) break;
       if (currentTime <= entry.endTime) {
         const elapsed = currentTime - entry.startTime;
-        const x =
+        const virtualX =
           entry.renderMode === 'scroll'
-            ? stageWidth - entry.speed * elapsed
+            ? TV_VIRTUAL_W - entry.speed * elapsed
             : 0;
-        active.push({ ...entry, x });
+        active.push({ ...entry, x: virtualX * visualScale });
       }
     }
     return active;
-  }, [scheduled, currentTime, stageWidth, settings.assConfig]);
+  }, [scheduled, currentTime, visualScale, settings.assConfig]);
 
   const handleTogglePlay = () => {
     if (isPlaying) {
@@ -579,8 +642,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     onNotify(`已导出 ${exportedCount} 条弹幕至 ${fileName}`, 'success');
   };
 
-  // Track vertical geometry inside the 16:9 stage
-  const laneTopPx = (lane: number) => 12 + lane * 26;
+  // Track vertical geometry inside the 16:9 stage (proportionally scaled from 1920x1080 TV canvas)
+  const laneTopPx = (lane: number) =>
+    Math.round((TV_TOP_MARGIN_PX + lane * tvLaneHeightPx) * visualScale);
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -759,20 +823,39 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
           {/* Left Stage + Density Timeline */}
           <div className="lg:col-span-5 p-5 flex flex-col gap-4 bg-slate-50/50 dark:bg-[#0D131F] overflow-y-auto">
-            {/* Live 16:9 Stage */}
-            <div className="space-y-2.5">
+            {/* Live 16:9 Stage (supports browser Fullscreen with 1920x1080 TV-accurate collision scaling) */}
+            <div
+              ref={stageWrapperRef}
+              className={
+                isFullscreen
+                  ? 'fixed inset-0 z-50 bg-[#05080F] p-4 flex flex-col justify-between gap-3'
+                  : 'space-y-2.5'
+              }
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-3">
-                  <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                  <label
+                    className={`inline-flex items-center gap-1.5 cursor-pointer select-none ${
+                      isFullscreen
+                        ? 'text-slate-200'
+                        : 'text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
                     <input
                       type="checkbox"
                       checked={iptvRenderMode}
                       onChange={(e) => setIptvRenderMode(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                     />
-                    IPTV 首版模式（顶部 3 轨 · 全白 · 固定字号 · 仅读 p[1]）
+                    IPTV 首版模式（顶部 3 轨 · 全白 · 1080p 电视等比）
                   </label>
-                  <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                  <label
+                    className={`inline-flex items-center gap-1.5 cursor-pointer select-none ${
+                      isFullscreen
+                        ? 'text-slate-300'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
                     <input
                       type="checkbox"
                       checked={dropOnOverflow}
@@ -782,15 +865,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     满轨防重叠丢弃
                   </label>
                 </div>
-                <span className="font-mono tabular-nums text-slate-500 shrink-0">
-                  {trackCount} 轨 · 同屏 {activeStageComments.length}
+                <span
+                  className={`font-mono tabular-nums shrink-0 ${
+                    isFullscreen ? 'text-slate-300' : 'text-slate-500'
+                  }`}
+                >
+                  1920×1080 基准 · {trackCount} 轨 · 同屏 {activeStageComments.length}
                   {droppedCount > 0 ? ` · 满轨丢弃 ${droppedCount}` : ''}
                 </span>
               </div>
 
               <div
                 ref={stageRef}
-                className="relative aspect-video w-full rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none"
+                className={
+                  isFullscreen
+                    ? 'relative flex-1 w-full max-w-[calc((100vh-110px)*16/9)] mx-auto aspect-video rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none'
+                    : 'relative aspect-video w-full rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none'
+                }
               >
                 {/* Subtle IPTV 3-track safe-zone guide */}
                 {iptvRenderMode && (
@@ -801,8 +892,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     {[0, 1, 2].map((l) => (
                       <div
                         key={l}
-                        style={{ top: `${laneTopPx(l)}px` }}
-                        className="absolute left-2 text-[10px] font-mono text-slate-600/70 leading-[22px]"
+                        style={{
+                          top: `${laneTopPx(l)}px`,
+                          lineHeight: `${renderLineHeightPx}px`,
+                        }}
+                        className="absolute left-2 text-[10px] font-mono text-slate-600/70"
                       >
                         T{l + 1}
                       </div>
@@ -825,9 +919,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         style={{
                           top: `${topPx}px`,
                           color: entry.renderColor,
-                          fontSize: `${STAGE_FONT_PX}px`,
+                          fontSize: `${renderFontPx}px`,
+                          lineHeight: `${renderLineHeightPx}px`,
                         }}
-                        className="absolute left-1/2 -translate-x-1/2 font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
                       >
                         {entry.item.text}
                       </span>
@@ -838,11 +933,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       <span
                         key={entry.key}
                         style={{
-                          bottom: `${16 + entry.lane * 24}px`,
+                          bottom: `${Math.round((24 + entry.lane * tvLaneHeightPx) * visualScale)}px`,
                           color: entry.renderColor,
-                          fontSize: `${STAGE_FONT_PX}px`,
+                          fontSize: `${renderFontPx}px`,
+                          lineHeight: `${renderLineHeightPx}px`,
                         }}
-                        className="absolute left-1/2 -translate-x-1/2 font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
                       >
                         {entry.item.text}
                       </span>
@@ -856,9 +952,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         left: 0,
                         transform: `translate3d(${entry.x.toFixed(1)}px, 0, 0)`,
                         color: entry.renderColor,
-                        fontSize: `${STAGE_FONT_PX}px`,
+                        fontSize: `${renderFontPx}px`,
+                        lineHeight: `${renderLineHeightPx}px`,
                       }}
-                      className="absolute font-medium leading-[22px] whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                      className="absolute font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
                     >
                       {entry.item.text}
                     </span>
@@ -866,10 +963,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 })}
 
                 <div className="absolute bottom-2 left-2.5 text-[10px] font-mono text-slate-500">
-                  {iptvRenderMode ? 'IPTV 顶部 3 轨道区' : '全屏 8 轨道模式'}
+                  {iptvRenderMode
+                    ? `IPTV 顶部 3 轨道（按 1080p ${tvFontPx}px 字号等比排轨）`
+                    : `全屏 8 轨道（按 1080p ${tvFontPx}px 字号等比排轨）`}
                 </div>
-                <div className="absolute bottom-2 right-2.5 text-[11px] font-mono tabular-nums text-slate-300 bg-black/50 px-1.5 py-0.5 rounded">
-                  {formatSeconds(currentTime)} / {formatSeconds(maxDuration)}
+                <div className="absolute bottom-2 right-2.5 flex items-center gap-1.5">
+                  <span className="text-[11px] font-mono tabular-nums text-slate-300 bg-black/55 px-1.5 py-0.5 rounded">
+                    {formatSeconds(currentTime)} / {formatSeconds(maxDuration)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleFullscreen()}
+                    title={isFullscreen ? '退出全屏 (ESC)' : '全屏预览电视大屏效果'}
+                    className="p-1 text-slate-200 hover:text-white bg-black/55 hover:bg-black/80 rounded cursor-pointer"
+                  >
+                    {isFullscreen ? (
+                      <Minimize2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Maximize2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
                 </div>
               </div>
 
@@ -918,6 +1031,24 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   className="h-8 px-2 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md shrink-0 cursor-pointer"
                 >
                   {playbackRate}x
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullscreen()}
+                  title={isFullscreen ? '退出全屏' : '全屏预览'}
+                  className="h-8 px-2.5 text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  {isFullscreen ? (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      退出全屏
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      全屏
+                    </>
+                  )}
                 </button>
               </div>
             </div>

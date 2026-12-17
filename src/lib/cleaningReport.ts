@@ -37,6 +37,10 @@ export function auditCategoryLabel(cat: ComplianceAuditEntry['category']): strin
       return '检查4 · 书面语/标记泄漏';
     case 'gate5EntityOrLen':
       return '检查5 · 合规/实体/字数';
+    case 'llm_audit_removed':
+      return '大模型终审 · 剔除漏网';
+    case 'llm_audit_fixed':
+      return '大模型终审 · 纠错修正';
   }
 }
 
@@ -84,6 +88,15 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
     )
     .join('');
 
+  const sourceTagLabel = (src: string) =>
+    src === 'ai'
+      ? 'AI原创'
+      : src === 'meme'
+        ? '热梗直留'
+        : src === 'template'
+          ? '模板池'
+          : '原句保底';
+
   const beforeAfterRows = report.moments
     .filter((m) => m.generated.length > 0)
     .slice(0, 60)
@@ -95,9 +108,9 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
       const outHtml = m.generated
         .map(
           (c) =>
-            `<div class="out-line"><span class="src-tag src-${c.source}">${
-              c.source === 'ai' ? 'AI原创' : c.source === 'template' ? '模板池' : '原句'
-            }</span> ${escHtml(c.text)}</div>`
+            `<div class="out-line"><span class="src-tag src-${c.source}">${sourceTagLabel(
+              c.source
+            )}</span> ${escHtml(c.text)}</div>`
         )
         .join('');
       return `
@@ -141,11 +154,71 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
         <td class="mono">${formatSeconds(c.time)}</td>
         <td class="mono muted">${c.time.toFixed(3)}</td>
         <td class="bold">${escHtml(c.text)}</td>
-        <td><span class="src-tag src-${c.source}">${c.source === 'ai' ? 'AI原创' : c.source === 'template' ? '模板池' : '原句'}</span></td>
+        <td><span class="src-tag src-${c.source}">${sourceTagLabel(c.source)}</span></td>
         <td class="muted">${escHtml(c.momentId)} · ${escHtml(c.eventSummary)}</td>
       </tr>`
     )
     .join('');
+
+  const mp = report.strategyAnalysis.mediaProfile;
+  const pb = report.strategyAnalysis.promptPlaybook;
+  const preciseGenresText =
+    report.strategyAnalysis.preciseGenres && report.strategyAnalysis.preciseGenres.length > 0
+      ? report.strategyAnalysis.preciseGenres.join(' · ')
+      : mp?.genres && mp.genres.length > 0
+        ? mp.genres.join(' · ')
+        : '';
+  const playbookHtml = pb
+    ? `
+    <div class="kpi-box" style="margin-top:12px;background:#f5f3ff;border-color:#ddd6fe;">
+      <div class="kpi-label" style="color:#6d28d9;font-weight:700;">本集定向清洗策略简报（已自动注入改写与终审 Prompt）</div>
+      ${pb.toneGuidance ? `<div style="margin-top:6px;font-size:12px;color:#1e293b;"><b>弹幕口吻与雷区指引：</b>${escHtml(pb.toneGuidance)}</div>` : ''}
+      ${pb.memeAndCrossoverNotes ? `<div style="margin-top:5px;font-size:12px;color:#1e293b;"><b>热梗 / 谐音梗与联动提醒：</b>${escHtml(pb.memeAndCrossoverNotes)}</div>` : ''}
+      ${
+        pb.typoPairs && pb.typoPairs.length > 0
+          ? `<div style="margin-top:5px;font-size:12px;color:#1e293b;"><b>本片易错专名纠偏：</b>${escHtml(
+              pb.typoPairs.map((p) => `${p.wrong}→${p.right}`).join('、')
+            )}</div>`
+          : ''
+      }
+      ${
+        pb.plotSafeExemptions && pb.plotSafeExemptions.length > 0
+          ? `<div style="margin-top:5px;font-size:12px;color:#1e293b;"><b>本片正常剧情豁免词（不放宽红线）：</b>${escHtml(
+              pb.plotSafeExemptions.join('、')
+            )}</div>`
+          : ''
+      }
+    </div>`
+    : '';
+  const dossierHtml =
+    mp || report.strategyAnalysis.showBackgroundBrief || pb
+      ? `
+  <!-- 0. Verified Media Dossier -->
+  <section class="section">
+    <div class="section-head">
+      <h2>影视作品与当集核实档案</h2>
+      <span class="muted">${
+        mp?.userVerified ? '工作台已人工核实修改' : mp?.matched ? `联网检索来源：${escHtml(mp.sources?.join(' / ') || '多源检索')}` : '本地规则识别'
+      }</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;">
+      <div class="kpi-box">
+        <div class="kpi-label">匹配作品 / 年代 / 地区 / 细分题材</div>
+        <div style="font-weight:700;margin-top:4px;">${escHtml(mp?.matchedTitle || report.title)}${mp?.year ? ` (${escHtml(mp.year)})` : ''}</div>
+        <div class="kpi-sub">${escHtml([mp?.countries?.join(' / '), preciseGenresText].filter(Boolean).join(' · ') || genreLabel)}</div>
+        ${mp?.settingNotes ? `<div style="margin-top:6px;font-size:12px;color:#0f172a;"><b>设定边界：</b>${escHtml(mp.settingNotes)}</div>` : ''}
+        ${report.strategyAnalysis.showBackgroundBrief ? `<div style="margin-top:6px;font-size:12px;color:#334155;"><b>核验摘要：</b>${escHtml(report.strategyAnalysis.showBackgroundBrief)}</div>` : ''}
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">当集剧情简介与核实关键词</div>
+        ${mp?.episodeTitle ? `<div style="font-weight:700;margin-top:4px;">${escHtml(mp.episodeTitle)}</div>` : ''}
+        ${mp?.episodeSynopsis ? `<div style="margin-top:4px;font-size:12px;color:#334155;">${escHtml(mp.episodeSynopsis)}</div>` : mp?.synopsis ? `<div style="margin-top:4px;font-size:12px;color:#334155;">${escHtml(mp.synopsis.slice(0, 260))}</div>` : '<div class="kpi-sub">未填写当集简介</div>'}
+        ${mp?.keywords && mp.keywords.length > 0 ? `<div style="margin-top:6px;font-size:11px;color:#475569;"><b>核实关键词：</b>${escHtml(mp.keywords.join('、'))}</div>` : ''}
+      </div>
+    </div>
+    ${playbookHtml}
+  </section>`
+      : '';
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -331,6 +404,7 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
     margin-right: 4px;
   }
   .src-ai { background: #dbeafe; color: #1d4ed8; }
+  .src-meme { background: #ede9fe; color: #6d28d9; }
   .src-template { background: #f1f5f9; color: #475569; }
   .src-original { background: #fef3c7; color: #b45309; }
   .audit-cat {
@@ -344,6 +418,7 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
   .cat-stage1_like_strip { background: #e0f2fe; color: #0369a1; }
   .cat-stage1_filter { background: #fee2e2; color: #b91c1c; }
   .cat-stage4_gate { background: #ffedd5; color: #c2410c; }
+  .cat-stage5_llm_audit { background: #f3e8ff; color: #7e22ce; }
   .cleaned-arrow { font-size: 11px; color: #059669; margin-top: 3px; }
 
   @media (max-width: 960px) {
@@ -371,11 +446,12 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
     </div>
     <button class="print-btn" onclick="window.print()">打印 / 另存为 PDF</button>
   </header>
+  ${dossierHtml}
 
   <!-- 1. 14-Step Pipeline -->
   <section class="section">
     <div class="section-head">
-      <h2>处理流程：从原始弹幕到上屏的 14 道工序</h2>
+      <h2>处理流程：从原始弹幕到上屏的 15 道工序</h2>
       <span class="muted">单集全流程溯源指标 · 输出规范 iptv-danmu-raw/v1</span>
     </div>
     <div class="step-rows">
@@ -406,11 +482,12 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
         </div>
       </div>
       <div class="step-row">
-        <div class="row-badge badge-4"><div class="rb-title">第四步<br/>检查把关</div><div class="rb-sub">3 阶段</div></div>
-        <div class="row-cards cols-3">
+        <div class="row-badge badge-4"><div class="rb-title">第四步<br/>检查把关</div><div class="rb-sub">4 阶段</div></div>
+        <div class="row-cards cols-4">
           <div class="step-card tint-green"><div class="step-title"><span class="step-num">12</span>机器检查</div><div class="step-metric mono">通过 ${s.s12MachinePassed} 条 · 退回 ${s.s12MachineRejected} 条</div></div>
           <div class="step-card tint-green"><div class="step-title"><span class="step-num">13</span>数量补足</div><div class="step-metric mono">为 ${s.s13ReplenishedGroups} 组补足 ${s.s13ReplenishedCount} 条</div></div>
-          <div class="step-card tint-green"><div class="step-title"><span class="step-num">14</span>排入时间轴</div><div class="step-metric mono">${s.s14FinalOnScreen} 条上屏（${report.actualPerMinute} 条/分）</div></div>
+          <div class="step-card tint-green"><div class="step-title"><span class="step-num">14</span>大模型终审</div><div class="step-metric mono">${(s.s135LlmAuditChecked ?? 0) > 0 ? `复核 ${s.s135LlmAuditChecked} · 剔除 ${s.s135LlmAuditRemoved ?? 0} · 纠错 ${s.s135LlmAuditFixed ?? 0}` : '未启用 / 离线跳过'}</div></div>
+          <div class="step-card tint-green"><div class="step-title"><span class="step-num">15</span>排入时间轴</div><div class="step-metric mono">${s.s14FinalOnScreen} 条上屏（${report.actualPerMinute} 条/分）</div></div>
         </div>
       </div>
     </div>
@@ -440,8 +517,8 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
       </div>
       <div class="kpi-box">
         <div class="kpi-label">成片来源构成</div>
-        <div class="kpi-val mono">AI ${report.sourceBreakdown.ai} · 模板 ${report.sourceBreakdown.template}</div>
-        <div class="kpi-sub">原句保底 ${report.sourceBreakdown.original} 条</div>
+        <div class="kpi-val mono">AI ${report.sourceBreakdown.ai} · 热梗 ${report.sourceBreakdown.meme ?? 0} · 模板 ${report.sourceBreakdown.template}</div>
+        <div class="kpi-sub">原句保底 ${report.sourceBreakdown.original} 条（合计 ${report.finalComments.length} 条）</div>
       </div>
     </div>
   </section>

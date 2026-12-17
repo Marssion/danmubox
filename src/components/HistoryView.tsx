@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import JSZip from 'jszip';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   Download,
   Eye,
   FileText,
+  FolderArchive,
   History,
   Loader2,
   Search,
@@ -74,6 +76,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [subTab, setSubTab] = useState<HistoryFilterTab>('all');
   const [query, setQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [selectedRunIds, setSelectedRunIds] = useState<Record<string, boolean>>({});
+  const [batchExporting, setBatchExporting] = useState(false);
   const [confirmClear, setConfirmClear] = useState<'none' | 'cleaning' | 'download'>('none');
 
   const totals = useMemo(() => {
@@ -112,6 +116,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     );
   }, [cleaningHistory, query]);
 
+  const exportableCleaning = useMemo(
+    () => filteredCleaning.filter((r) => Boolean(getCachedReport(r.runId))),
+    [filteredCleaning, getCachedReport]
+  );
+
+  const selectedExportable = useMemo(
+    () => exportableCleaning.filter((r) => selectedRunIds[r.runId]),
+    [exportableCleaning, selectedRunIds]
+  );
+
   const filteredDownloads = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return downloadHistory;
@@ -126,13 +140,59 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const handleDownloadHtmlReport = (rec: CleaningHistoryRecord) => {
     const full = getCachedReport(rec.runId);
     if (!full) {
-      onNotify('该历史记录仅保留摘要，完整报告已超出本地缓存上限（保留最近 3 份完整报告）', 'info');
+      onNotify('该历史记录仅保留摘要，完整报告已超出本地缓存上限（本地保留最近 12 份，本次会话全部保留）', 'info');
       return;
     }
     const stem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
     const html = generateCleaningAuditHtml(full);
     triggerBrowserDownload(html, `${stem}.html`, 'text/html;charset=utf-8');
     onNotify(`已下载历史审核报告：${stem}.html`, 'success');
+  };
+
+  const handleDownloadCleanedJson = (rec: CleaningHistoryRecord) => {
+    const full = getCachedReport(rec.runId);
+    if (!full) {
+      onNotify('该历史记录仅保留摘要，完整清洗成片已超出本地缓存上限', 'info');
+      return;
+    }
+    const stem = sanitizeFileName(`${full.title}_${full.episode}_cleaned`);
+    triggerBrowserDownload(full.outputIptvJson, `${stem}.json`, 'application/json;charset=utf-8');
+    onNotify(`已导出历史清洗成片：${stem}.json`, 'success');
+  };
+
+  const handleBatchExportSelected = async () => {
+    if (selectedExportable.length === 0) {
+      onNotify('请先勾选至少一条带缓存的清洗记录', 'info');
+      return;
+    }
+    setBatchExporting(true);
+    try {
+      const zip = new JSZip();
+      for (const rec of selectedExportable) {
+        const full = getCachedReport(rec.runId);
+        if (!full) continue;
+        const folder =
+          selectedExportable.length > 1
+            ? zip.folder(sanitizeFileName(full.title || '未命名作品')) || zip
+            : zip;
+        const jsonStem = sanitizeFileName(`${full.title}_${full.episode}_cleaned`);
+        const htmlStem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
+        folder.file(`${jsonStem}.json`, full.outputIptvJson);
+        folder.file(`${htmlStem}.html`, generateCleaningAuditHtml(full));
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const zipName = `DanmuBox_历史清洗批量导出_${dateStamp}_${selectedExportable.length}集.zip`;
+      triggerBrowserDownload(blob, zipName, 'application/zip');
+      onNotify(
+        `已批量打包导出 ${selectedExportable.length} 集清洗成片 (IPTV JSON) 与 HTML 审核报告`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '批量导出 ZIP 失败', 'error');
+    } finally {
+      setBatchExporting(false);
+    }
   };
 
   const toggleExpand = (id: string) => {
@@ -152,7 +212,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               处理记录（下载记录与弹幕清洗历史）
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              自动持久化保存本机所有弹幕下载记录、清洗统计、Token 消耗明细与最近 3 份完整可视化审核报告
+              自动持久化保存本机所有弹幕下载记录、清洗统计、Token 消耗明细与最近 12 份完整可视化审核报告（本次会话全部可批量导出）
             </p>
           </div>
 
@@ -246,49 +306,91 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         {/* Section 1: Cleaning Records */}
         {showCleaning && (
           <section className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  弹幕清洗记录 ({filteredCleaning.length})
-                </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-3 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    弹幕清洗记录 ({filteredCleaning.length})
+                  </h3>
+                </div>
+                {exportableCleaning.length > 0 && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={
+                        exportableCleaning.length > 0 &&
+                        selectedExportable.length === exportableCleaning.length
+                      }
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        const next: Record<string, boolean> = {};
+                        if (checked) {
+                          for (const r of exportableCleaning) next[r.runId] = true;
+                        }
+                        setSelectedRunIds(next);
+                      }}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    <span>全选可导出项 ({exportableCleaning.length})</span>
+                  </label>
+                )}
               </div>
 
-              {cleaningHistory.length > 0 && (
-                <div className="flex items-center gap-2 text-xs">
-                  {confirmClear === 'cleaning' ? (
-                    <>
-                      <span className="text-red-600 dark:text-red-400">确认清空全部清洗记录？</span>
+              <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                {selectedExportable.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={batchExporting}
+                    onClick={() => void handleBatchExportSelected()}
+                    className="h-7 px-3 font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 rounded inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {batchExporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderArchive className="w-3.5 h-3.5" />
+                    )}
+                    批量导出选中清洗内容 ZIP ({selectedExportable.length} 集)
+                  </button>
+                )}
+
+                {cleaningHistory.length > 0 && (
+                  <div className="flex items-center gap-2 text-xs">
+                    {confirmClear === 'cleaning' ? (
+                      <>
+                        <span className="text-red-600 dark:text-red-400">确认清空全部清洗记录？</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClearCleaningHistory();
+                            setSelectedRunIds({});
+                            setConfirmClear('none');
+                          }}
+                          className="px-2 py-1 text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                        >
+                          确认清空
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClear('none')}
+                          className="px-2 py-1 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => {
-                          onClearCleaningHistory();
-                          setConfirmClear('none');
-                        }}
-                        className="px-2 py-1 text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                        onClick={() => setConfirmClear('cleaning')}
+                        className="text-slate-500 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center gap-1 cursor-pointer"
                       >
-                        确认清空
+                        <Trash2 className="w-3.5 h-3.5" />
+                        清空清洗记录
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmClear('none')}
-                        className="px-2 py-1 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
-                      >
-                        取消
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmClear('cleaning')}
-                      className="text-slate-500 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      清空清洗记录
-                    </button>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {filteredCleaning.length === 0 ? (
@@ -316,29 +418,48 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       className="p-4 bg-white dark:bg-[#111827] hover:bg-slate-50/50 dark:hover:bg-slate-900/30 transition-colors space-y-2.5 text-xs"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
-                              {rec.title} · {rec.episode}
-                            </span>
-                            <span className="font-mono text-[11px] text-slate-500">
-                              {genreLabel} · {rec.windowSec}s 滑窗
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono tabular-nums">
-                            <span className="inline-flex items-center gap-1">
-                              <Clock className="w-3 h-3" />
-                              {formatDateTime(rec.createdAt)}
-                            </span>
-                            <span>模型：{rec.usage.modelName || '未记录'}</span>
-                            <span>耗时：{(rec.elapsedMs / 1000).toFixed(1)}s</span>
-                            <span>
-                              条数：{rec.inputCount} →{' '}
-                              <strong className="text-blue-600 dark:text-blue-400">
-                                {rec.outputCount}
-                              </strong>{' '}
-                              ({rec.actualPerMinute} 条/分，目标 {rec.targetPerMinute})
-                            </span>
+                        <div className="min-w-0 flex items-start gap-2.5">
+                          <input
+                            type="checkbox"
+                            disabled={!fullReport}
+                            checked={Boolean(fullReport && selectedRunIds[rec.runId])}
+                            onChange={(e) =>
+                              setSelectedRunIds((prev) => ({
+                                ...prev,
+                                [rec.runId]: e.target.checked,
+                              }))
+                            }
+                            title={
+                              fullReport
+                                ? '勾选加入批量导出 ZIP'
+                                : '仅保留历史摘要，完整成片已超出本地缓存上限'
+                            }
+                            className="mt-1 rounded border-slate-300 text-blue-600 focus:ring-blue-600 disabled:opacity-30"
+                          />
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                                {rec.title} · {rec.episode}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500">
+                                {genreLabel} · {rec.windowSec}s 滑窗
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3" />
+                                {formatDateTime(rec.createdAt)}
+                              </span>
+                              <span>模型：{rec.usage.modelName || '未记录'}</span>
+                              <span>耗时：{(rec.elapsedMs / 1000).toFixed(1)}s</span>
+                              <span>
+                                条数：{rec.inputCount} →{' '}
+                                <strong className="text-blue-600 dark:text-blue-400">
+                                  {rec.outputCount}
+                                </strong>{' '}
+                                ({rec.actualPerMinute} 条/分，目标 {rec.targetPerMinute})
+                              </span>
+                            </div>
                           </div>
                         </div>
 
@@ -353,6 +474,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                               >
                                 <FileText className="w-3 h-3" />
                                 查看报告
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadCleanedJson(rec)}
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                IPTV JSON
                               </button>
                               <button
                                 type="button"
@@ -472,7 +601,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                             </div>
                             {!fullReport && (
                               <div className="font-sans text-amber-600 dark:text-amber-400">
-                                提示：仅保留历史摘要数据（浏览器本地缓存默认保留最近 3 份完整可视化报告）。
+                                提示：仅保留历史摘要数据（浏览器本地缓存默认保留最近 12 份完整报告与成片，本次会话全部保留）。
                               </div>
                             )}
                           </div>

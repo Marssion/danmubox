@@ -92,6 +92,9 @@ export interface AiModelConfig {
   baseUrl: string;
   apiKey: string; // Optional; leave empty for keyless local Ollama/LM Studio or server-side .env AI_LLM_API_KEY
   model: string;
+  auditModel?: string; // Optional stronger model for episode dossier drafting, entity glossary & final LLM audit (empty = reuse main model)
+  auditBaseUrl?: string; // Optional override Base URL for audit/dossier model (empty = reuse main baseUrl)
+  auditApiKey?: string; // Optional override API Key for audit/dossier model (empty = reuse main apiKey)
   useEmbedding: boolean;
   embeddingBaseUrl: string;
   embeddingApiKey: string;
@@ -113,8 +116,12 @@ export interface CleaningConfig {
   batchSize: number; // Default 8 events/request
   concurrency: number; // Adaptive initial concurrency (1-16)
   allowOriginalFallback: boolean; // Opt-in for IPTV copyright strictness
+  allowMemeVerbatim?: boolean; // Default true: preserve 1 compliance-checked iconic meme/catchphrase verbatim
   enforceIptv3TrackSpacing: boolean; // Spread timestamps to match IPTV top 3 tracks
   enableFeedbackRewrite: boolean; // Gate 1/2/3 pitfall-list rewrite loop
+  enableFinalLlmAudit?: boolean; // Default true: final LLM compliance & quality audit pass before timeline output
+  autoDraftEpisodeDossier?: boolean; // Default true: auto-run AI episode synopsis/keywords/genre extraction on import
+  customGenreTags?: string[]; // Persisted custom & AI-discovered precise genre tags
   customEntitiesText: string; // Optional manual character/item whitelist additions
   // Intuitive user-tunable cleaning logic details
   stripLikeCounts: boolean; // Strip trailing/embedded like counters
@@ -122,9 +129,19 @@ export interface CleaningConfig {
   filterIptvNonCompliant: boolean; // Remove profanity/ads/non-TV controls
   customBlockwordsText: string; // Extra custom blockwords (comma/space separated)
   similarityMaxJaccard: number; // Gate 1 max bigram Jaccard (0.25 - 0.70, default 0.42)
+  minTextLength: number; // Min characters per generated comment (2 - 10, default 3)
   maxTextLength: number; // Max characters per generated comment (12 - 60, default 26)
   windowSecOverride: number; // 0 = AI/genre auto; 10-40 = manual sliding window seconds
   customStylePrompt: string; // Optional extra style guidance appended to AI prompt
+  // Event richness, per-event caps & stratified retention tuning
+  perEventMaxA: number; // 0 = auto-scale with targetPerMinute; >0 = manual A-tier max per event
+  perEventMaxB: number; // 0 = auto-scale with targetPerMinute; >0 = manual B-tier max per event
+  perEventMaxC: number; // 0 = auto-scale with targetPerMinute; >0 = manual C-tier max per event
+  eventCropPercent: number; // 0 = auto-adapt to target density; 10-85 = manual % of raw events to crop
+  tierRatioA: number; // Stratified A-tier share weight (default 50)
+  tierRatioB: number; // Stratified B-tier share weight (default 30)
+  tierRatioC: number; // Stratified C-tier share weight (default 20)
+  tierAMinCount: number; // 0 = auto (>=4); 2-12 = min raw comments to classify a cluster as A-tier
 }
 
 export interface AppSettings {
@@ -348,7 +365,7 @@ export interface CleanedCommentRecord {
   id: string;
   time: number;
   text: string;
-  source: 'ai' | 'template' | 'original';
+  source: 'ai' | 'template' | 'original' | 'meme';
   momentId: string;
   eventSummary: string;
   assertion: EventAssertion;
@@ -382,14 +399,72 @@ export interface CleaningGateStats {
   feedbackRewrites: number;
 }
 
+export interface MediaLookupProfile {
+  matched: boolean;
+  queryTitle: string;
+  matchedTitle: string;
+  originalTitle?: string;
+  year?: string;
+  mediaType?: 'tv' | 'movie' | 'anime' | 'unknown';
+  countries: string[];
+  genres: string[];
+  directors: string[];
+  actors: string[];
+  episodesCount?: number;
+  synopsis: string;
+  wikiExtract?: string;
+  cardSubtitle?: string;
+  // Episode-level & editable verification fields
+  episodeNumber?: number;
+  episodeTitle?: string;
+  episodeSynopsis?: string;
+  settingNotes?: string;
+  keywords?: string[];
+  userVerified?: boolean;
+  sources: string[];
+  fetchedAt: number;
+}
+
+export interface EpisodePromptPlaybook {
+  /** Tailored tone & style guidance for this show/episode */
+  toneGuidance: string;
+  /** Per-show homophone / typo correction pairs discovered by AI */
+  typoPairs: Array<{ wrong: string; right: string }>;
+  /** Plot-safe terms exempted from generic non-redline filters for this show */
+  plotSafeExemptions: string[];
+  /** Show-specific puns, memes, or shared-universe crossover notes */
+  memeAndCrossoverNotes: string;
+}
+
+export interface VerifiedMediaContext {
+  profile: MediaLookupProfile;
+  genreOverride: CleaningGenreSelection; // 'auto' | 'anime' | 'costume' | 'modern'
+  settingNotes: string;
+  synopsis: string;
+  episodeTitle: string;
+  episodeSynopsis: string;
+  actors: string[];
+  keywords: string[];
+  promptPlaybook?: EpisodePromptPlaybook;
+  userModified: boolean;
+  aiDrafted?: boolean;
+  aiAddedGenreTags?: string[];
+}
+
 export interface AiStrategyAnalysis {
   resolvedGenre: CleaningGenre;
+  preciseGenres?: string[];
   genreReason: string;
   recommendedDensity: number;
   windowSec: number;
   aiEntities: string[];
   showGlossaryEntities?: string[];
   rejectedCandidates?: string[];
+  mediaProfile?: MediaLookupProfile;
+  showBackgroundBrief?: string;
+  episodeSynopsis?: string;
+  verifiedKeywords?: string[];
+  promptPlaybook?: EpisodePromptPlaybook;
   decidedBy: 'llm' | 'rules';
 }
 
@@ -434,6 +509,9 @@ export interface Cleaning14StepStats {
   s12MachineRejected: number;
   s13ReplenishedGroups: number;
   s13ReplenishedCount: number;
+  s135LlmAuditChecked?: number;
+  s135LlmAuditRemoved?: number;
+  s135LlmAuditFixed?: number;
   s14FinalOnScreen: number;
 }
 
@@ -446,7 +524,7 @@ export interface CleaningEntityStat {
 export interface ComplianceAuditEntry {
   id: string;
   time: number;
-  stage: 'stage1_like_strip' | 'stage1_filter' | 'stage4_gate';
+  stage: 'stage1_like_strip' | 'stage1_filter' | 'stage4_gate' | 'stage5_llm_audit';
   category:
     | 'like_stripped'
     | 'repeat_stripped'
@@ -459,7 +537,9 @@ export interface ComplianceAuditEntry {
     | 'gate2Drift'
     | 'gate3Assertion'
     | 'gate4AiTone'
-    | 'gate5EntityOrLen';
+    | 'gate5EntityOrLen'
+    | 'llm_audit_removed'
+    | 'llm_audit_fixed';
   originalText: string;
   cleanedText?: string;
   reason: string;
@@ -492,6 +572,7 @@ export interface CleaningRunReport {
     ai: number;
     template: number;
     original: number;
+    meme?: number;
   };
   gateStats: CleaningGateStats;
   usage: CleaningUsageStats;
@@ -519,6 +600,7 @@ export interface CleaningHistoryRecord {
     ai: number;
     template: number;
     original: number;
+    meme?: number;
   };
   usage: CleaningUsageStats;
   stepStats: Cleaning14StepStats;

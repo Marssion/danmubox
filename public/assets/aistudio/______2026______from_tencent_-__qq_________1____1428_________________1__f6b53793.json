@@ -1,0 +1,15 @@
+{
+  "format": "iptv-danmu-raw/v1",
+  "stem": "多喜一家人(2026)【电视剧】from tencent - 【qq】 多喜一家人 第1集 天降1428万拆迁款！蒋欣李光洁叔嫂斗心眼",
+  "title": "多喜一家人(2026)【电视剧】from tencent",
+  "episode": "【qq】 多喜一家人 第1集 天降1428万拆迁款！蒋欣李光洁叔嫂斗心眼",
+  "episode_id": 10002,
+  "anime_id": 6853779,
+  "keyword": "多喜一家人",
+  "source": "danmu_api(本机部署) + 腾讯视频",
+  "fetched_at": "2026-12-10 15:16:24",
+  "downloaded": 0,
+  "saved": 0,
+  "sampled": false,
+  "comments": []
+}

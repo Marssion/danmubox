@@ -14,6 +14,7 @@ const ACTIVE_PROFILE_KEY = 'danmubox_active_profile_v1';
 const DOWNLOAD_HISTORY_KEY = 'danmubox_download_history_v1';
 const CLEANING_HISTORY_KEY = 'danmubox_cleaning_history_v1';
 const CLEANING_REPORT_CACHE_KEY = 'danmubox_cleaning_report_cache_v1';
+const PERF_DEFAULTS_MIGRATED_KEY = 'danmubox_perf_defaults_migrated_v2';
 
 export const DEFAULT_SOURCE_PRIORITY: SourcePriorityItem[] = [
   {
@@ -246,6 +247,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     baseUrl: 'http://127.0.0.1:11434/v1',
     apiKey: '',
     model: 'qwen2.5:7b',
+    auditModel: '',
+    auditBaseUrl: '',
+    auditApiKey: '',
     useEmbedding: false,
     embeddingBaseUrl: 'http://127.0.0.1:11434/v1',
     embeddingApiKey: '',
@@ -260,20 +264,33 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoDetectStrategy: true,
     genre: 'auto',
     targetPerMinute: 70,
-    batchSize: 8,
-    concurrency: 4,
+    batchSize: 16,
+    concurrency: 10,
     allowOriginalFallback: false,
+    allowMemeVerbatim: true,
     enforceIptv3TrackSpacing: true,
     enableFeedbackRewrite: true,
+    enableFinalLlmAudit: true,
+    autoDraftEpisodeDossier: true,
+    customGenreTags: [],
     customEntitiesText: '',
     stripLikeCounts: true,
     filterPlatformTerms: true,
     filterIptvNonCompliant: true,
     customBlockwordsText: '',
     similarityMaxJaccard: 0.42,
+    minTextLength: 3,
     maxTextLength: 26,
     windowSecOverride: 0,
     customStylePrompt: '',
+    perEventMaxA: 0,
+    perEventMaxB: 0,
+    perEventMaxC: 0,
+    eventCropPercent: 0,
+    tierRatioA: 50,
+    tierRatioB: 30,
+    tierRatioC: 20,
+    tierAMinCount: 0,
   },
 };
 
@@ -317,10 +334,25 @@ export function loadSettings(): AppSettings {
         ...DEFAULT_SETTINGS.aiConfig,
         ...(parsed.aiConfig || {}),
       },
-      cleaningConfig: {
-        ...DEFAULT_SETTINGS.cleaningConfig,
-        ...(parsed.cleaningConfig || {}),
-      },
+      cleaningConfig: (() => {
+        const merged = {
+          ...DEFAULT_SETTINGS.cleaningConfig,
+          ...(parsed.cleaningConfig || {}),
+        };
+        // One-time smooth upgrade for legacy default batchSize=10/concurrency=6 cached in localStorage
+        try {
+          if (!localStorage.getItem(PERF_DEFAULTS_MIGRATED_KEY)) {
+            if (merged.batchSize === 10 && merged.concurrency === 6) {
+              merged.batchSize = DEFAULT_SETTINGS.cleaningConfig.batchSize;
+              merged.concurrency = DEFAULT_SETTINGS.cleaningConfig.concurrency;
+            }
+            localStorage.setItem(PERF_DEFAULTS_MIGRATED_KEY, '1');
+          }
+        } catch {
+          // ignore storage flag errors
+        }
+        return merged;
+      })(),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -536,20 +568,15 @@ export function saveCachedCleaningReport(report: CleaningRunReport): void {
   try {
     const existing = loadCachedCleaningReports();
     const entries = Object.entries(existing).filter(([id]) => id !== report.runId);
-    // Keep up to 3 most recent full reports in localStorage to stay comfortably under quota
+    // Keep up to 12 most recent full reports in localStorage (gracefully shrinking if quota is exceeded)
     entries.unshift([report.runId, report]);
-    const trimmed = Object.fromEntries(entries.slice(0, 3));
-    try {
-      localStorage.setItem(CLEANING_REPORT_CACHE_KEY, JSON.stringify(trimmed));
-    } catch {
-      // Fallback: try keeping only the newest single report
+    for (const limit of [12, 8, 5, 3, 1]) {
       try {
-        localStorage.setItem(
-          CLEANING_REPORT_CACHE_KEY,
-          JSON.stringify({ [report.runId]: report })
-        );
+        const trimmed = Object.fromEntries(entries.slice(0, limit));
+        localStorage.setItem(CLEANING_REPORT_CACHE_KEY, JSON.stringify(trimmed));
+        return;
       } catch {
-        // Ignore if episode report alone exceeds browser quota
+        // try smaller cap
       }
     }
   } catch {

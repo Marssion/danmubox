@@ -87,6 +87,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     message: string;
     latencyMs?: number;
   } | null>(null);
+  const [auditTesting, setAuditTesting] = useState(false);
+  const [auditTestResult, setAuditTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    latencyMs?: number;
+  } | null>(null);
 
   useEffect(() => {
     void getAiProxyStatus()
@@ -169,6 +175,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onNotify(msg, 'error');
     } finally {
       setAiTesting(false);
+    }
+  };
+
+  const handleTestAuditConnection = async () => {
+    const targetModel = (settings.aiConfig.auditModel || '').trim() || settings.aiConfig.model;
+    const targetBaseUrl = (settings.aiConfig.auditBaseUrl || '').trim() || settings.aiConfig.baseUrl;
+    const targetApiKey = (settings.aiConfig.auditApiKey || '').trim() || settings.aiConfig.apiKey;
+    setAuditTesting(true);
+    setAuditTestResult(null);
+    try {
+      const res = await testAiConnection(targetBaseUrl, targetApiKey, targetModel);
+      setAuditTestResult({
+        ok: true,
+        message: `终审模型已联通（${targetModel}）`,
+        latencyMs: res.latencyMs,
+      });
+      onNotify(`终审模型连接成功（${res.latencyMs} ms）`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '终审模型连接失败';
+      setAuditTestResult({ ok: false, message: msg });
+      onNotify(msg, 'error');
+    } finally {
+      setAuditTesting(false);
     }
   };
 
@@ -806,6 +835,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
               </div>
+            </div>
+
+            {/* Independent Audit & Dossier Model (Optional Stronger Model) */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium text-slate-800 dark:text-slate-200">
+                    终审 / 建档独立模型（可选 · 推荐配更强推理模型）
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    用于「当集档案与角色库构建」及「大模型终审清理（纠错 + 去 AI 腔）」；留空则自动沿用上方主写作模型。
+                  </p>
+                </div>
+                {(settings.aiConfig.auditModel || '').trim() && (
+                  <button
+                    type="button"
+                    disabled={auditTesting}
+                    onClick={() => void handleTestAuditConnection()}
+                    className="h-7 px-2.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    {auditTesting && <Loader2 className="w-3 h-3 animate-spin" />}
+                    测试终审模型
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-slate-500 mb-1">
+                    终审 / 建档模型 ID（留空沿用主模型）
+                  </label>
+                  <input
+                    type="text"
+                    list="danmubox-discovered-models"
+                    value={settings.aiConfig.auditModel || ''}
+                    onChange={(e) => {
+                      setAuditTestResult(null);
+                      updateAiConfig({ auditModel: e.target.value });
+                    }}
+                    placeholder={`默认沿用 ${settings.aiConfig.model || '主模型'}`}
+                    className="w-full h-8 px-2.5 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">
+                    独立 Base URL（可选，留空复用主地址）
+                  </label>
+                  <input
+                    type="url"
+                    value={settings.aiConfig.auditBaseUrl || ''}
+                    onChange={(e) => {
+                      setAuditTestResult(null);
+                      updateAiConfig({ auditBaseUrl: e.target.value });
+                    }}
+                    placeholder="留空复用主模型 Base URL"
+                    className="w-full h-8 px-2.5 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">
+                    独立 API Key（可选，留空复用主密钥）
+                  </label>
+                  <input
+                    type="password"
+                    value={settings.aiConfig.auditApiKey || ''}
+                    onChange={(e) => {
+                      setAuditTestResult(null);
+                      updateAiConfig({ auditApiKey: e.target.value });
+                    }}
+                    placeholder="留空复用主模型 API Key"
+                    className="w-full h-8 px-2.5 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              {auditTestResult && (
+                <div
+                  className={`text-xs inline-flex items-center gap-1.5 ${
+                    auditTestResult.ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {auditTestResult.ok ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {auditTestResult.message}
+                  {auditTestResult.latencyMs !== undefined && ` (${auditTestResult.latencyMs} ms)`}
+                </div>
+              )}
             </div>
 
             {/* Pricing & Optional Embedding Model */}

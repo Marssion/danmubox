@@ -420,53 +420,99 @@ export async function fetchCommentById(
     };
   }
 
-  let res: ProxyTextResult;
-  if (options.format === 'iptv-raw-v1') {
-    // Prefer @dan-uni/dan-any (`danuni.json`) output from danmu_api; fall back to `json` if remote lacks dan-any
-    try {
-      res = await proxyFetchText({
-        profile,
-        path: `/api/v2/comment/${commentId}`,
-        method: 'GET',
-        query: {
-          format: 'danuni.json',
-          duration: options.duration ? 'true' : undefined,
-        },
-      });
-    } catch {
-      res = await proxyFetchText({
-        profile,
-        path: `/api/v2/comment/${commentId}`,
-        method: 'GET',
-        query: {
-          format: 'json',
-          duration: options.duration ? 'true' : undefined,
-        },
-      });
-    }
-  } else {
-    res = await proxyFetchText({
+  const requestFormat = options.format === 'iptv-raw-v1' ? 'json' : meta.apiFormatParam;
+
+  const fetchOnce = async (epId: number, fmt: string): Promise<ProxyTextResult> =>
+    proxyFetchText({
       profile,
-      path: `/api/v2/comment/${commentId}`,
+      path: `/api/v2/comment/${epId}`,
       method: 'GET',
       query: {
-        format: meta.apiFormatParam,
+        format: fmt,
         duration: options.duration ? 'true' : undefined,
       },
     });
+
+  let activeCommentId = commentId;
+  let res: ProxyTextResult | null = null;
+  let parsed: ReturnType<typeof parseDanmuText> = { items: [] };
+  let lastErr: unknown = null;
+
+  try {
+    res = await fetchOnce(activeCommentId, requestFormat);
+    parsed = parseDanmuText(res.text);
+  } catch (err) {
+    lastErr = err;
   }
 
-  const parsed = parseDanmuText(res.text);
+  // Auto-recovery if upstream returned 0 comments (transient platform hiccup) or 404 (ephemeral episodeId expired/restarted)
+  if (!res || parsed.items.length === 0) {
+    await new Promise((r) => setTimeout(r, 1000));
+
+    // If we have keyword/title metadata, try refreshing the ephemeral episodeId from danmu_api first
+    const lookupKeyword = (
+      options.iptvMeta?.keyword ||
+      options.iptvMeta?.title ||
+      options.title ||
+      ''
+    )
+      .replace(/\(20\d{2}\).*$/, '')
+      .replace(/【[^】]*】/g, '')
+      .replace(/from\s+\w+/gi, '')
+      .trim();
+    const targetEpTitle = (options.iptvMeta?.episode || '').trim();
+    const targetAnimeTitle = (options.iptvMeta?.title || '').trim();
+
+    if (lookupKeyword) {
+      try {
+        const refreshed = await searchEpisodes(profile, lookupKeyword);
+        const matchedAnime =
+          refreshed.animes.find((a) => targetAnimeTitle && a.animeTitle === targetAnimeTitle) ||
+          refreshed.animes.find((a) => options.iptvMeta?.animeId && a.animeId === options.iptvMeta.animeId) ||
+          refreshed.animes[0];
+        const matchedEp =
+          matchedAnime?.episodes?.find((e) => targetEpTitle && e.episodeTitle === targetEpTitle) ||
+          matchedAnime?.episodes?.find((e) => e.episodeId === commentId);
+        if (matchedEp && matchedEp.episodeId) {
+          activeCommentId = matchedEp.episodeId;
+        }
+      } catch {
+        // fall through to direct retry with original commentId
+      }
+    }
+
+    try {
+      const retryRes = await fetchOnce(activeCommentId, requestFormat);
+      const retryParsed = parseDanmuText(retryRes.text);
+      if (retryParsed.items.length > 0) {
+        res = retryRes;
+        parsed = retryParsed;
+        lastErr = null;
+      }
+    } catch (retryErr) {
+      lastErr = retryErr;
+    }
+  }
+
+  if (!res) {
+    throw lastErr instanceof Error ? lastErr : new Error('弹幕拉取失败，请重新搜索后重试');
+  }
+
+  if (parsed.items.length === 0) {
+    throw new Error(
+      '上游平台本轮返回 0 条弹幕（可能是平台临时限流、该集暂无公开弹幕，或搜索缓存已过期），已阻止保存空白文件，请稍后重试或切换其他平台源'
+    );
+  }
 
   if (options.format === 'iptv-raw-v1') {
     const iptvRes = serializeToIptvRawV1(
       parsed.items,
       {
-        title: options.iptvMeta?.title || options.title || `作品 #${commentId}`,
-        episode: options.iptvMeta?.episode || `第${commentId}集`,
+        title: options.iptvMeta?.title || options.title || `作品 #${activeCommentId}`,
+        episode: options.iptvMeta?.episode || `第${activeCommentId}集`,
         stem: options.iptvMeta?.stem,
         source: options.iptvMeta?.source || formatProvenanceSource(profile),
-        episodeId: options.iptvMeta?.episodeId ?? commentId,
+        episodeId: options.iptvMeta?.episodeId ?? activeCommentId,
         animeId: options.iptvMeta?.animeId,
         keyword: options.iptvMeta?.keyword,
         videoDuration: options.iptvMeta?.videoDuration ?? parsed.videoDuration,

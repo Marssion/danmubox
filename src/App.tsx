@@ -117,7 +117,14 @@ export default function App() {
 
   const [inspectionPayload, setInspectionPayload] =
     useState<DanmuInspectionPayload | null>(null);
+  const [cleanerPayload, setCleanerPayload] =
+    useState<DanmuInspectionPayload | null>(null);
   const [autoStartCleanerNonce, setAutoStartCleanerNonce] = useState(0);
+  const [viewReportNonce, setViewReportNonce] = useState(0);
+  const [cleanerStatusBadge, setCleanerStatusBadge] = useState<{
+    label: string;
+    running: boolean;
+  } | null>(null);
   const [downloadLogs, setDownloadLogs] = useState<DownloadTaskItem[]>(() =>
     loadDownloadHistory()
   );
@@ -410,7 +417,7 @@ export default function App() {
   const handleSendToCleaner = useCallback(
     (payload: DanmuInspectionPayload, autoStart = false) => {
       setViewedCleanerReport(null);
-      setInspectionPayload(payload);
+      setCleanerPayload(payload);
       if (autoStart) {
         setAutoStartCleanerNonce((n) => n + 1);
       }
@@ -419,16 +426,21 @@ export default function App() {
     []
   );
 
-  const handleCleaningReportCompleted = useCallback((report: CleaningRunReport) => {
-    reportCacheRef.current.set(report.runId, report);
-    saveCachedCleaningReport(report);
-    setViewedCleanerReport(report);
-    const summary = buildCleaningHistoryRecord(report);
-    setCleaningHistory((prev) => [
-      summary,
-      ...prev.filter((r) => r.runId !== report.runId).slice(0, 59),
-    ]);
-  }, []);
+  const handleCleaningReportCompleted = useCallback(
+    (report: CleaningRunReport, options?: { fromBatch?: boolean }) => {
+      reportCacheRef.current.set(report.runId, report);
+      saveCachedCleaningReport(report);
+      if (!options?.fromBatch) {
+        setViewedCleanerReport(report);
+      }
+      const summary = buildCleaningHistoryRecord(report);
+      setCleaningHistory((prev) => [
+        summary,
+        ...prev.filter((r) => r.runId !== report.runId).slice(0, 59),
+      ]);
+    },
+    []
+  );
 
   const getCachedReport = useCallback((runId: string): CleaningRunReport | null => {
     return reportCacheRef.current.get(runId) || null;
@@ -437,6 +449,7 @@ export default function App() {
   const handleOpenCleaningReportFromHistory = useCallback(
     (report: CleaningRunReport) => {
       setViewedCleanerReport(report);
+      setViewReportNonce((n) => n + 1);
       setActiveTab('cleaner');
       notify(`已打开历史清洗报告：${report.title} · ${report.episode}`, 'info');
     },
@@ -546,6 +559,20 @@ export default function App() {
               {item.id === 'search' && (
                 <span className="text-[11px] font-mono text-slate-400">
                   {isMac ? '⌘K' : 'Ctrl+K'}
+                </span>
+              )}
+              {item.id === 'cleaner' && cleanerStatusBadge && (
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
+                    cleanerStatusBadge.running
+                      ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {cleanerStatusBadge.running && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
+                  )}
+                  {cleanerStatusBadge.label}
                 </span>
               )}
               {item.id === 'history' &&
@@ -905,23 +932,25 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'cleaner' && (
+          <div className={activeTab === 'cleaner' ? 'h-full w-full' : 'hidden'}>
             <CleanerView
-              sourcePayload={inspectionPayload}
+              sourcePayload={cleanerPayload}
               initialReport={viewedCleanerReport}
+              viewReportNonce={viewReportNonce}
               autoStartNonce={autoStartCleanerNonce}
               settings={settings}
               onUpdateSettings={updateSettings}
               onLoadSourcePayload={(payload) => {
                 setViewedCleanerReport(null);
-                setInspectionPayload(payload);
+                setCleanerPayload(payload);
               }}
               onReportCompleted={handleCleaningReportCompleted}
               onInspectCleaned={handleInspect}
+              onActiveStatusChange={setCleanerStatusBadge}
               onOpenSettings={() => setActiveTab('settings')}
               onNotify={notify}
             />
-          )}
+          </div>
 
           {activeTab === 'history' && (
             <HistoryView
