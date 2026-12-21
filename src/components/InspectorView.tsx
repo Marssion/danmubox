@@ -593,6 +593,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         const res = serializeToIptvRawV1(
           list,
           {
+            code: payload?.iptvMeta?.code,
             title: payload?.iptvMeta?.title || payload?.title || '未命名作品',
             episode: payload?.iptvMeta?.episode || payload?.subtitle || '第1集',
             stem,

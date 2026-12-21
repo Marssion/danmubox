@@ -508,6 +508,7 @@ export async function fetchCommentById(
     const iptvRes = serializeToIptvRawV1(
       parsed.items,
       {
+        code: options.iptvMeta?.code,
         title: options.iptvMeta?.title || options.title || `作品 #${activeCommentId}`,
         episode: options.iptvMeta?.episode || `第${activeCommentId}集`,
         stem: options.iptvMeta?.stem,
@@ -708,6 +709,7 @@ export async function fetchCommentByUrl(
     const iptvRes = serializeToIptvRawV1(
       parsed.items,
       {
+        code: params.iptvMeta?.code,
         title: params.iptvMeta?.title || params.url,
         episode: params.iptvMeta?.episode || '直链抓取剧集',
         stem: params.iptvMeta?.stem,

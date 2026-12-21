@@ -1,25 +1,35 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
+  Edit3,
   FileSpreadsheet,
   FileUp,
   FolderArchive,
   ListPlus,
   Loader2,
+  Pause,
   Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
   SlidersHorizontal,
-  Square,
+  Sparkles,
   Trash2,
-  AlertCircle,
+  X,
 } from 'lucide-react';
 import type {
   AppSettings,
   BatchCandidateAnime,
+  BatchEpisodeItem,
   BatchMediaEntry,
+  DanmuInspectionPayload,
   EpisodeItem,
   ServerProfile,
 } from '../types/danmu';
@@ -34,6 +44,7 @@ import {
 import {
   buildExportFileName,
   getFormatMeta,
+  parseDanmuText,
   sanitizeFileName,
   triggerBrowserDownload,
 } from '../lib/danmuFormats';
@@ -41,12 +52,38 @@ import {
   detectItemSource,
   sortAnimesBySourcePriority,
 } from '../lib/storage';
+import {
+  buildDownloadedPayloadKey,
+  clearPersistedBatchManifest,
+  deleteDownloadedPayloadByKey,
+  deleteDownloadedPayloadsByEntry,
+  loadAllDownloadedBatchPayloads,
+  loadPersistedBatchManifest,
+  saveDownloadedBatchPayload,
+  savePersistedBatchManifest,
+} from '../lib/batchManifestStore';
+import type { DownloadedBatchPayloadRecord } from '../lib/batchManifestStore';
+import {
+  autoDetectExcelMapping,
+  buildBatchEntriesFromExcel,
+  createIptvExcelTemplateBlob,
+  extractEpisodeNumber,
+  parseExcelFile,
+} from '../lib/excelManifest';
+import type {
+  ExcelColumnMapping,
+  ParsedExcelWorkbook,
+} from '../lib/excelManifest';
 
 interface BatchImportViewProps {
   profile: ServerProfile;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenSettings: () => void;
+  onSendBatchToCleaner: (
+    items: Array<{ fileName: string; payload: DanmuInspectionPayload }>
+  ) => void;
+  onActiveStatusChange?: (status: { label: string; running: boolean } | null) => void;
   onAddDownloadLog: (entry: {
     title: string;
     fileName: string;
@@ -81,26 +118,72 @@ function filterEpisodesByRange(
   const clean = rangeExpr.trim().toLowerCase();
   if (!clean || clean === 'all' || clean === '全部') return episodes;
 
-  const chosenIndices = new Set<number>();
+  const chosenNums = new Set<number>();
   const tokens = clean.split(/[,，\s]+/).filter(Boolean);
   for (const token of tokens) {
     const rangeMatch = token.match(/^(\d+)\s*[-~到至]\s*(\d+)$/);
     if (rangeMatch) {
       const start = Math.max(1, parseInt(rangeMatch[1], 10));
-      const end = Math.min(episodes.length, parseInt(rangeMatch[2], 10));
+      const end = parseInt(rangeMatch[2], 10);
       for (let i = start; i <= end; i++) {
-        chosenIndices.add(i - 1);
+        chosenNums.add(i);
       }
     } else if (/^\d+$/.test(token)) {
       const num = parseInt(token, 10);
-      if (num >= 1 && num <= episodes.length) {
-        chosenIndices.add(num - 1);
+      if (num >= 1) {
+        chosenNums.add(num);
       }
     }
   }
 
-  if (chosenIndices.size === 0) return episodes;
-  return episodes.filter((_, idx) => chosenIndices.has(idx));
+  if (chosenNums.size === 0) return episodes;
+
+  // Prefer matching by actual extracted episode number; fall back to 1-based array index if none matched
+  const byNumber = episodes.filter((ep, idx) =>
+    chosenNums.has(extractEpisodeNumber(ep, idx + 1))
+  );
+  if (byNumber.length > 0) return byNumber;
+
+  return episodes.filter((_, idx) => chosenNums.has(idx + 1));
+}
+
+/**
+ * Bind IPTV mediaCode from entry.episodeCodeMap or entry.mediaCode onto resolved episodes
+ */
+function decorateResolvedEpisodes(
+  episodes: EpisodeItem[],
+  entry: BatchMediaEntry,
+  preserveExisting?: BatchEpisodeItem[]
+): BatchEpisodeItem[] {
+  const existingByEpId = new Map<number, BatchEpisodeItem>();
+  if (preserveExisting) {
+    for (const prev of preserveExisting) {
+      existingByEpId.set(prev.episodeId, prev);
+    }
+  }
+
+  return episodes.map((ep, idx) => {
+    const epNum = extractEpisodeNumber(ep, idx + 1);
+    const prev = existingByEpId.get(ep.episodeId);
+    const mappedCode =
+      entry.episodeCodeMap?.[epNum] ??
+      entry.episodeCodeMap?.[idx + 1] ??
+      entry.mediaCode;
+
+    return {
+      ...ep,
+      mediaCode: prev?.mediaCode || mappedCode || undefined,
+      overrideAnimeId: prev?.overrideAnimeId,
+      overrideAnimeTitle: prev?.overrideAnimeTitle,
+      overrideSourceHint: prev?.overrideSourceHint,
+      overrideEpisodeId: prev?.overrideEpisodeId,
+      overrideEpisodeTitle: prev?.overrideEpisodeTitle,
+      downloadStatus: prev?.downloadStatus || 'pending',
+      downloadCount: prev?.downloadCount,
+      downloadFileName: prev?.downloadFileName,
+      downloadError: prev?.downloadError,
+    };
+  });
 }
 
 /**
@@ -110,7 +193,6 @@ function parseMediaListText(rawText: string): BatchMediaEntry[] {
   const trimmed = rawText.trim();
   if (!trimmed) return [];
 
-  // Try JSON array first
   if (trimmed.startsWith('[')) {
     try {
       const arr = JSON.parse(trimmed);
@@ -123,6 +205,7 @@ function parseMediaListText(rawText: string): BatchMediaEntry[] {
                 item.title || item.name || item.anime || item.url || ''
               ).trim();
               if (!title) return null;
+              const code = String(item.code || item.mediaCode || '').trim();
               const epRange = String(
                 item.episodes || item.episode || item.range || ''
               ).trim();
@@ -130,7 +213,11 @@ function parseMediaListText(rawText: string): BatchMediaEntry[] {
               const combined = [title, epRange, src ? `@${src}` : '']
                 .filter(Boolean)
                 .join(' | ');
-              return parseSingleLine(combined, idx);
+              const entry = parseSingleLine(combined, idx);
+              if (entry && code) {
+                entry.mediaCode = code;
+              }
+              return entry;
             }
             return null;
           })
@@ -146,9 +233,8 @@ function parseMediaListText(rawText: string): BatchMediaEntry[] {
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'));
 
-  // Skip CSV header row if detected
   const filteredLines = lines.filter((line, idx) => {
-    if (idx === 0 && /^(片名|标题|影视名称|title|name)[,\t|]/i.test(line)) {
+    if (idx === 0 && /^(code|媒资编码|片名|标题|影视名称|title|name)[,\t|]/i.test(line)) {
       return false;
     }
     return true;
@@ -163,7 +249,6 @@ function parseSingleLine(line: string, idx: number): BatchMediaEntry | null {
   const clean = line.trim();
   if (!clean) return null;
 
-  // Check if direct video URL
   if (/^https?:\/\//i.test(clean)) {
     const parts = clean.split(/[|\t]/).map((p) => p.trim());
     const urlPart = parts[0];
@@ -181,15 +266,14 @@ function parseSingleLine(line: string, idx: number): BatchMediaEntry | null {
       resolvedEpisodes: [],
       downloadedCount: 0,
       totalToDownload: 0,
+      urlDownloadStatus: 'pending',
     };
   }
 
-  // Extract explicit @source anywhere in line
   const sourceMatch = clean.match(/@([a-zA-Z0-9_-]+)/);
   const explicitSource = sourceMatch ? sourceMatch[1] : undefined;
   const withoutSource = clean.replace(/\s*@[a-zA-Z0-9_-]+/g, '').trim();
 
-  // Split by pipe, tab, or comma (CSV)
   const columns = withoutSource
     .split(/[|\t,，]/)
     .map((c) => c.trim())
@@ -198,7 +282,6 @@ function parseSingleLine(line: string, idx: number): BatchMediaEntry | null {
   let queryTitle = columns[0] || withoutSource;
   let episodeFilter = columns[1] || '';
 
-  // Also detect inline range at end of title like "庆余年 1-12"
   if (!episodeFilter) {
     const trailingRange = queryTitle.match(/\s+(\d+\s*[-~]\s*\d+)$/);
     if (trailingRange) {
@@ -207,7 +290,6 @@ function parseSingleLine(line: string, idx: number): BatchMediaEntry | null {
     }
   }
 
-  // Decide search vs match mode
   const isFileOrSpecificEp =
     VIDEO_EXT_RE.test(queryTitle) || SEASON_EP_RE.test(queryTitle);
 
@@ -232,18 +314,94 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
   settings,
   onUpdateSettings,
   onOpenSettings,
+  onSendBatchToCleaner,
+  onActiveStatusChange,
   onAddDownloadLog,
   onUpdateDownloadLog,
   onNotify,
 }) => {
   const [importText, setImportText] = useState('');
   const [entries, setEntries] = useState<BatchMediaEntry[]>([]);
-  const [running, setRunning] = useState<'idle' | 'resolving' | 'downloading'>(
-    'idle'
-  );
+  const [sourceFileName, setSourceFileName] = useState<string | undefined>(undefined);
+  const [running, setRunning] = useState<'idle' | 'resolving' | 'downloading'>('idle');
+  const [pausing, setPausing] = useState(false);
   const [showPriorityDrawer, setShowPriorityDrawer] = useState(false);
-  const abortRef = useRef(false);
+  const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
+  const [loadingMoreForId, setLoadingMoreForId] = useState<string | null>(null);
+  const [switchingEpKey, setSwitchingEpKey] = useState<string | null>(null);
+
+  // Inline single-entry title & platform edit state (for failed/custom re-search)
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [editingExplicitSource, setEditingExplicitSource] = useState('');
+  const [retryingEntryId, setRetryingEntryId] = useState<string | null>(null);
+
+  // Excel Column Mapping Modal State
+  const [pendingWorkbook, setPendingWorkbook] = useState<ParsedExcelWorkbook | null>(null);
+  const [selectedSheetIdx, setSelectedSheetIdx] = useState(0);
+  const [excelMapping, setExcelMapping] = useState<ExcelColumnMapping>({
+    codeCol: -1,
+    titleCol: 0,
+    episodeCol: -1,
+    sourceCol: -1,
+    groupByTitle: true,
+  });
+
+  // Downloaded payloads metadata (stored in IndexedDB so refresh preserves full downloadable/cleanable files)
+  const [downloadedPayloadCount, setDownloadedPayloadCount] = useState(0);
+  const [cleanPromptModal, setCleanPromptModal] = useState<{
+    downloadedCount: number;
+    codedCount: number;
+    zipName?: string;
+  } | null>(null);
+  const [sendingToCleaner, setSendingToCleaner] = useState(false);
+
+  const pauseRequestedRef = useRef(false);
+  const hydratedRef = useRef(false);
+  const entriesRef = useRef<BatchMediaEntry[]>(entries);
+  entriesRef.current = entries;
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Hydrate manifest + downloaded payload count from IndexedDB on initial mount
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      loadPersistedBatchManifest(),
+      loadAllDownloadedBatchPayloads(),
+    ]).then(([saved, payloads]) => {
+      if (cancelled) return;
+      hydratedRef.current = true;
+      if (saved && saved.entries.length > 0) {
+        setEntries((prev) => (prev.length > 0 ? prev : saved.entries));
+        if (saved.sourceFileName) setSourceFileName(saved.sourceFileName);
+      }
+      setDownloadedPayloadCount(Object.keys(payloads).length);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-persist manifest to IndexedDB
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void savePersistedBatchManifest(entries, sourceFileName);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [entries, sourceFileName]);
+
+  // Warn before page unload if actively matching/downloading
+  useEffect(() => {
+    if (running === 'idle') return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [running]);
 
   const enabledSources = useMemo(
     () => settings.sourcePriority.filter((s) => s.enabled),
@@ -255,15 +413,89 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     [entries]
   );
 
-  const totalResolvedEpisodes = useMemo(
-    () =>
-      selectedEntries.reduce(
-        (acc, item) =>
-          acc + (item.mode === 'url' ? 1 : item.resolvedEpisodes.length),
-        0
-      ),
-    [selectedEntries]
-  );
+  const stats = useMemo(() => {
+    let resolvedEntriesCount = 0;
+    let pendingResolveCount = 0;
+    let totalEpisodes = 0;
+    let downloadedEpisodes = 0;
+    let pendingDownloadEpisodes = 0;
+    let overriddenEpisodes = 0;
+
+    for (const item of selectedEntries) {
+      if (item.status === 'idle' || item.status === 'error') {
+        pendingResolveCount++;
+      } else if (item.status === 'resolved' || item.status === 'done' || item.status === 'downloading') {
+        resolvedEntriesCount++;
+      }
+
+      if (item.mode === 'url') {
+        if (item.status === 'resolved' || item.status === 'done' || item.status === 'downloading') {
+          totalEpisodes++;
+          if (item.urlDownloadStatus === 'done') downloadedEpisodes++;
+          else pendingDownloadEpisodes++;
+        }
+      } else {
+        totalEpisodes += item.resolvedEpisodes.length;
+        for (const ep of item.resolvedEpisodes) {
+          if (ep.downloadStatus === 'done') downloadedEpisodes++;
+          else pendingDownloadEpisodes++;
+          if (ep.overrideAnimeId || ep.overrideEpisodeId) overriddenEpisodes++;
+        }
+      }
+    }
+
+    return {
+      resolvedEntriesCount,
+      pendingResolveCount,
+      totalEpisodes,
+      downloadedEpisodes,
+      pendingDownloadEpisodes,
+      overriddenEpisodes,
+    };
+  }, [selectedEntries]);
+
+  // Report live sidebar status badge to App.tsx
+  useEffect(() => {
+    if (!onActiveStatusChange) return;
+    if (running === 'resolving') {
+      onActiveStatusChange({
+        label: `匹配 ${stats.resolvedEntriesCount}/${selectedEntries.length}`,
+        running: true,
+      });
+    } else if (running === 'downloading') {
+      onActiveStatusChange({
+        label: `下载 ${stats.downloadedEpisodes}/${stats.totalEpisodes}`,
+        running: true,
+      });
+    } else if (entries.length > 0) {
+      onActiveStatusChange({
+        label: `清单 ${entries.length}`,
+        running: false,
+      });
+    } else {
+      onActiveStatusChange(null);
+    }
+  }, [
+    running,
+    stats.resolvedEntriesCount,
+    stats.downloadedEpisodes,
+    stats.totalEpisodes,
+    selectedEntries.length,
+    entries.length,
+    onActiveStatusChange,
+  ]);
+
+  const updateEntry = (
+    id: string,
+    updater: Partial<BatchMediaEntry> | ((prev: BatchMediaEntry) => BatchMediaEntry)
+  ) => {
+    setEntries((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        return typeof updater === 'function' ? updater(item) : { ...item, ...updater };
+      })
+    );
+  };
 
   const handleImportText = () => {
     const parsed = parseMediaListText(importText);
@@ -280,39 +512,102 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     if (!files || files.length === 0) return;
     let totalAdded = 0;
     const allNew: BatchMediaEntry[] = [];
+
     for (const file of Array.from(files)) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      if (ext === 'xlsx' || ext === 'xls') {
+        try {
+          const wb = await parseExcelFile(file);
+          if (wb.sheets.length === 0) {
+            onNotify(`Excel 文件「${file.name}」未读取到有效数据行`, 'error');
+            continue;
+          }
+          setPendingWorkbook(wb);
+          setSelectedSheetIdx(0);
+          setExcelMapping(autoDetectExcelMapping(wb.sheets[0].headers));
+          return; // Open column mapping confirmation dialog
+        } catch (err) {
+          onNotify(
+            `解析 Excel 失败：${err instanceof Error ? err.message : '文件格式异常'}`,
+            'error'
+          );
+          continue;
+        }
+      }
+
+      if (ext === 'csv') {
+        // Also support column mapping if CSV has a code column header
+        try {
+          const wb = await parseExcelFile(file);
+          if (wb.sheets.length > 0) {
+            const detected = autoDetectExcelMapping(wb.sheets[0].headers);
+            if (detected.codeCol >= 0) {
+              setPendingWorkbook(wb);
+              setSelectedSheetIdx(0);
+              setExcelMapping(detected);
+              return;
+            }
+          }
+        } catch {
+          // fall back to plain text parser
+        }
+      }
+
       const text = await file.text();
       const parsed = parseMediaListText(text);
       allNew.push(...parsed);
       totalAdded += parsed.length;
     }
+
     if (totalAdded > 0) {
       setEntries((prev) => [...prev, ...allNew]);
       onNotify(`从文件导入了 ${totalAdded} 项影视名单`, 'success');
     } else {
-      onNotify('文件中未找到有效条目（支持 TXT / CSV / JSON）', 'error');
+      onNotify('文件中未找到有效条目（支持 Excel .xlsx/.xls / CSV / TXT / JSON）', 'error');
     }
+  };
+
+  const handleConfirmExcelImport = () => {
+    if (!pendingWorkbook) return;
+    const sheet = pendingWorkbook.sheets[selectedSheetIdx];
+    if (!sheet) return;
+    const built = buildBatchEntriesFromExcel(sheet, excelMapping);
+    if (built.length === 0) {
+      onNotify('当前列映射未解析到有效片名，请检查「片名栏」设置', 'error');
+      return;
+    }
+    setEntries((prev) => [...prev, ...built]);
+    setSourceFileName(pendingWorkbook.fileName);
+    setPendingWorkbook(null);
+    onNotify(
+      `已从「${pendingWorkbook.fileName}」导入 ${built.length} 项 IPTV 媒资清单（已自动保存断点）`,
+      'success'
+    );
+  };
+
+  const handleDownloadExcelTemplate = () => {
+    const blob = createIptvExcelTemplateBlob();
+    triggerBrowserDownload(
+      blob,
+      'DanmuBox_IPTV媒资清单模板.xlsx',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    onNotify('已下载 Excel 媒资清单模板 (.xlsx)', 'info');
   };
 
   const handleDownloadCsvTemplate = () => {
     const csv = [
-      '片名,集数范围,指定来源(可选)',
-      '葬送的芙莉莲,1-12,',
-      '庆余年 第二季,1-5,@tencent',
-      '赴山海S01E01,,@iqiyi',
+      'code,片名,集数,指定平台(可选)',
+      'IPTV_2025_000101,庆余年 第二季,1,腾讯视频',
+      'IPTV_2025_000102,庆余年 第二季,2,腾讯视频',
+      'IPTV_2025_000201,葬送的芙莉莲,1-5,',
     ].join('\r\n');
     triggerBrowserDownload(
       '\uFEFF' + csv,
-      'danmubox_影视名单模板.csv',
+      'DanmuBox_IPTV媒资清单模板.csv',
       'text/csv;charset=utf-8'
     );
-    onNotify('已下载 CSV 名单模板', 'info');
-  };
-
-  const updateEntry = (id: string, patch: Partial<BatchMediaEntry>) => {
-    setEntries((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
-    );
+    onNotify('已下载 CSV 清单模板', 'info');
   };
 
   const moveSourcePriority = (index: number, direction: -1 | 1) => {
@@ -341,11 +636,10 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     updateEntry(entry.id, { status: 'resolving', error: undefined });
 
     try {
-      // Mode 1: Direct URL
       if (entry.mode === 'url') {
         const updated: BatchMediaEntry = {
           ...entry,
-          status: 'resolved',
+          status: entry.urlDownloadStatus === 'done' ? 'done' : 'resolved',
           matchedSource: entry.explicitSource || '直链',
           totalToDownload: 1,
         };
@@ -353,12 +647,10 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         return updated;
       }
 
-      // Mode 2: Filename / SxxExx auto-match (/api/v2/match)
       if (entry.mode === 'match') {
         const tryPlatforms: Array<string | undefined> = entry.explicitSource
           ? [entry.explicitSource]
-          : settings.sourcePriorityMode === 'sequential' &&
-              enabledSources.length > 0
+          : settings.sourcePriorityMode === 'sequential' && enabledSources.length > 0
             ? [...enabledSources.map((s) => s.id), undefined]
             : [undefined];
 
@@ -366,7 +658,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         let matchedSourceLabel = '';
 
         for (const platform of tryPlatforms) {
-          if (abortRef.current) break;
+          if (pauseRequestedRef.current) break;
           const fileNamePayload = platform
             ? `${entry.queryTitle} @${platform}`
             : entry.queryTitle;
@@ -375,7 +667,6 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               fileName: fileNamePayload,
             });
             if (result.matches.length > 0) {
-              // Group matches by animeId
               const grouped = new Map<number, BatchCandidateAnime>();
               for (const m of result.matches) {
                 const detected = detectItemSource(m, settings.sourcePriority);
@@ -405,7 +696,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               break;
             }
           } catch {
-            // Try next platform in sequential fallback mode
+            // Try next platform
           }
         }
 
@@ -414,7 +705,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         }
 
         const primary = bestMatches[0];
-        const eps = primary.episodes || [];
+        const eps = decorateResolvedEpisodes(primary.episodes || [], entry);
         const updated: BatchMediaEntry = {
           ...entry,
           status: 'resolved',
@@ -422,6 +713,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           selectedCandidateId: primary.animeId,
           matchedSource: matchedSourceLabel,
           resolvedEpisodes: eps,
+          downloadedCount: eps.filter((e) => e.downloadStatus === 'done').length,
           totalToDownload: eps.length,
         };
         updateEntry(entry.id, updated);
@@ -449,9 +741,8 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         settings.sourcePriorityMode === 'sequential' &&
         enabledSources.length > 0
       ) {
-        // Query top priority platforms sequentially until we hit a match
         for (const src of enabledSources) {
-          if (abortRef.current) break;
+          if (pauseRequestedRef.current) break;
           try {
             const res = await searchAnime(
               profile,
@@ -467,11 +758,10 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               break;
             }
           } catch {
-            // continue to next priority source
+            // continue
           }
         }
-        // Fallback to plain search if @platform returned nothing
-        if (rawCandidates.length === 0 && !abortRef.current) {
+        if (rawCandidates.length === 0 && !pauseRequestedRef.current) {
           const res = await searchAnime(profile, entry.queryTitle);
           const sorted = sortAnimesBySourcePriority(
             res.animes,
@@ -487,7 +777,6 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           }));
         }
       } else {
-        // Default: Global search then rank strictly by sourcePriority
         const res = await searchAnime(profile, entry.queryTitle);
         const sorted = sortAnimesBySourcePriority(
           res.animes,
@@ -513,19 +802,21 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         bangumi.episodes,
         entry.episodeFilter
       );
+      const decoratedEps = decorateResolvedEpisodes(filteredEps, entry);
 
       const updated: BatchMediaEntry = {
         ...entry,
         status: 'resolved',
         candidates: rawCandidates.map((c) =>
           c.animeId === best.animeId
-            ? { ...c, episodeCount: bangumi.episodes.length }
+            ? { ...c, episodeCount: bangumi.episodes.length, episodes: bangumi.episodes }
             : c
         ),
         selectedCandidateId: best.animeId,
         matchedSource: best.sourceHint,
-        resolvedEpisodes: filteredEps,
-        totalToDownload: filteredEps.length,
+        resolvedEpisodes: decoratedEps,
+        downloadedCount: 0,
+        totalToDownload: decoratedEps.length,
       };
       updateEntry(entry.id, updated);
       return updated;
@@ -541,6 +832,151 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     }
   };
 
+  /**
+   * Open inline title & platform editor for a single entry
+   */
+  const handleStartEditEntry = (entry: BatchMediaEntry) => {
+    setEditingEntryId(entry.id);
+    setEditingTitle(entry.queryTitle);
+    setEditingExplicitSource(entry.explicitSource || '');
+  };
+
+  /**
+   * Re-search a single entry immediately (optionally with an updated title and/or cleared/changed platform)
+   */
+  const handleResearchSingleEntry = async (
+    entry: BatchMediaEntry,
+    overrides?: {
+      queryTitle?: string;
+      explicitSource?: string | undefined;
+    }
+  ) => {
+    const nextTitle = (overrides?.queryTitle ?? entry.queryTitle).trim();
+    if (!nextTitle) {
+      onNotify('片名不能为空，请输入有效的搜索片名', 'error');
+      return;
+    }
+
+    const hasExplicitOverride = overrides !== undefined && 'explicitSource' in overrides;
+    const rawSource = hasExplicitOverride ? overrides.explicitSource : entry.explicitSource;
+    const nextExplicitSource = rawSource
+      ? rawSource.trim().replace(/^@/, '') || undefined
+      : undefined;
+
+    const nextMode: BatchMediaEntry['mode'] = /^https?:\/\//i.test(nextTitle)
+      ? 'url'
+      : VIDEO_EXT_RE.test(nextTitle) || SEASON_EP_RE.test(nextTitle)
+        ? 'match'
+        : 'search';
+
+    const changedQuery =
+      nextTitle !== entry.queryTitle ||
+      nextExplicitSource !== entry.explicitSource ||
+      nextMode !== entry.mode;
+
+    if (changedQuery) {
+      await deleteDownloadedPayloadsByEntry(entry.id);
+      const allPayloads = await loadAllDownloadedBatchPayloads();
+      setDownloadedPayloadCount(Object.keys(allPayloads).length);
+    }
+
+    const preparedEntry: BatchMediaEntry = {
+      ...entry,
+      queryTitle: nextTitle,
+      explicitSource: nextExplicitSource,
+      mode: nextMode,
+      status: 'idle',
+      error: undefined,
+      candidates: [],
+      selectedCandidateId: undefined,
+      matchedSource: undefined,
+      resolvedEpisodes: [],
+      downloadedCount: 0,
+      totalToDownload: 0,
+      urlDownloadStatus: nextMode === 'url' ? 'pending' : entry.urlDownloadStatus,
+    };
+
+    if (editingEntryId === entry.id) {
+      setEditingEntryId(null);
+    }
+
+    // Ensure any previous batch pause flag does not abort a standalone single-entry search
+    pauseRequestedRef.current = false;
+    setRetryingEntryId(entry.id);
+    updateEntry(entry.id, preparedEntry);
+
+    try {
+      const result = await resolveSingleEntry(preparedEntry);
+      if (result.status === 'resolved' || result.status === 'done') {
+        const picked = result.candidates.find((c) => c.animeId === result.selectedCandidateId);
+        onNotify(
+          `「${nextTitle}」重新搜索成功：已匹配 [${result.matchedSource || '默认源'}] ${
+            picked?.animeTitle || nextTitle
+          }${result.totalToDownload > 0 ? `（${result.totalToDownload} 集）` : ''}`,
+          'success'
+        );
+      } else {
+        onNotify(
+          `「${nextTitle}」${nextExplicitSource ? `（@${nextExplicitSource}）` : ''}仍未搜索到相关影视：${
+            result.error || '请尝试简化片名或去除指定平台'
+          }`,
+          'error'
+        );
+      }
+    } finally {
+      setRetryingEntryId((curr) => (curr === entry.id ? null : curr));
+    }
+  };
+
+  /**
+   * Fetch all available platform versions for a series so user can override any episode to another platform
+   */
+  const handleLoadAllPlatformCandidates = async (entry: BatchMediaEntry) => {
+    setLoadingMoreForId(entry.id);
+    try {
+      const res = await searchAnime(profile, entry.queryTitle);
+      const sorted = sortAnimesBySourcePriority(
+        res.animes,
+        settings.sourcePriority,
+        false
+      );
+      const existingById = new Map(entry.candidates.map((c) => [c.animeId, c]));
+      const merged: BatchCandidateAnime[] = [...entry.candidates];
+      let addedCount = 0;
+
+      for (const a of sorted) {
+        if (!existingById.has(a.animeId)) {
+          merged.push({
+            animeId: a.animeId,
+            animeTitle: a.animeTitle,
+            sourceHint:
+              detectItemSource(a, settings.sourcePriority)?.label || '聚合源',
+            episodeCount: a.episodeCount || 0,
+          });
+          addedCount++;
+        }
+      }
+
+      updateEntry(entry.id, { candidates: merged });
+      onNotify(
+        addedCount > 0
+          ? `已为「${entry.queryTitle}」补充检索到 ${addedCount} 个其他平台候选源`
+          : `「${entry.queryTitle}」当前已列出全部可用平台候选源`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(
+        `检索其他平台失败：${err instanceof Error ? err.message : '请求异常'}`,
+        'error'
+      );
+    } finally {
+      setLoadingMoreForId(null);
+    }
+  };
+
+  /**
+   * Switch series-level primary platform candidate
+   */
   const handleSwitchCandidate = async (
     entry: BatchMediaEntry,
     newAnimeId: number
@@ -554,28 +990,30 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     });
 
     try {
-      if (cand.episodes && cand.episodes.length > 0) {
-        const filtered = filterEpisodesByRange(
-          cand.episodes,
-          entry.episodeFilter
-        );
-        updateEntry(entry.id, {
-          status: 'resolved',
-          resolvedEpisodes: filtered,
-          totalToDownload: filtered.length,
-        });
-      } else {
+      let fullEps = cand.episodes;
+      if (!fullEps || fullEps.length === 0) {
         const { bangumi } = await getBangumiDetail(profile, newAnimeId);
-        const filtered = filterEpisodesByRange(
-          bangumi.episodes,
-          entry.episodeFilter
-        );
-        updateEntry(entry.id, {
-          status: 'resolved',
-          resolvedEpisodes: filtered,
-          totalToDownload: filtered.length,
-        });
+        fullEps = bangumi.episodes;
       }
+      const filtered = filterEpisodesByRange(fullEps, entry.episodeFilter);
+      const decorated = decorateResolvedEpisodes(filtered, entry);
+      await deleteDownloadedPayloadsByEntry(entry.id);
+      const allPayloads = await loadAllDownloadedBatchPayloads();
+      setDownloadedPayloadCount(Object.keys(allPayloads).length);
+
+      updateEntry(entry.id, (prev) => ({
+        ...prev,
+        status: 'resolved',
+        candidates: prev.candidates.map((c) =>
+          c.animeId === newAnimeId
+            ? { ...c, episodeCount: fullEps!.length, episodes: fullEps }
+            : c
+        ),
+        resolvedEpisodes: decorated,
+        downloadedCount: 0,
+        totalToDownload: decorated.length,
+        error: undefined,
+      }));
     } catch (err) {
       updateEntry(entry.id, {
         status: 'error',
@@ -584,43 +1022,216 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     }
   };
 
-  const handleBatchResolve = async (): Promise<BatchMediaEntry[]> => {
-    const targets = entries.filter((e) => e.selected);
-    if (targets.length === 0) {
-      onNotify('请先勾选需要解析的影视条目', 'error');
-      return [];
+  /**
+   * Override a SINGLE episode's danmaku source platform (and auto-align its episodeId on that platform)
+   */
+  const handleOverrideEpisodeCandidate = async (
+    entry: BatchMediaEntry,
+    epIndex: number,
+    targetAnimeIdStr: string
+  ) => {
+    const ep = entry.resolvedEpisodes[epIndex];
+    if (!ep) return;
+    const epKey = `${entry.id}::${epIndex}`;
+
+    // Reset back to series default
+    if (!targetAnimeIdStr || Number(targetAnimeIdStr) === entry.selectedCandidateId) {
+      await deleteDownloadedPayloadByKey(buildDownloadedPayloadKey(entry.id, epIndex));
+      const allPayloads = await loadAllDownloadedBatchPayloads();
+      setDownloadedPayloadCount(Object.keys(allPayloads).length);
+      updateEntry(entry.id, (prev) => {
+        const nextEps = prev.resolvedEpisodes.map((item, i) =>
+          i === epIndex
+            ? {
+                ...item,
+                overrideAnimeId: undefined,
+                overrideAnimeTitle: undefined,
+                overrideSourceHint: undefined,
+                overrideEpisodeId: undefined,
+                overrideEpisodeTitle: undefined,
+                downloadStatus: 'pending' as const,
+                downloadError: undefined,
+              }
+            : item
+        );
+        const doneCount = nextEps.filter((e) => e.downloadStatus === 'done').length;
+        return {
+          ...prev,
+          status: doneCount >= nextEps.length && nextEps.length > 0 ? 'done' : 'resolved',
+          resolvedEpisodes: nextEps,
+          downloadedCount: doneCount,
+        };
+      });
+      return;
     }
 
-    abortRef.current = false;
+    const targetAnimeId = Number(targetAnimeIdStr);
+    const targetCand = entry.candidates.find((c) => c.animeId === targetAnimeId);
+    if (!targetCand) return;
+
+    setSwitchingEpKey(epKey);
+    try {
+      let candEpisodes = targetCand.episodes;
+      if (!candEpisodes || candEpisodes.length === 0) {
+        const { bangumi } = await getBangumiDetail(profile, targetAnimeId);
+        candEpisodes = bangumi.episodes;
+      }
+
+      if (!candEpisodes || candEpisodes.length === 0) {
+        throw new Error(`目标平台「${targetCand.sourceHint}」未返回剧集列表`);
+      }
+
+      // Align by episode number first, then by same array index, else first episode
+      const desiredEpNum = extractEpisodeNumber(ep, epIndex + 1);
+      const matchedTargetEp =
+        candEpisodes.find((ce, cIdx) => extractEpisodeNumber(ce, cIdx + 1) === desiredEpNum) ||
+        candEpisodes[Math.min(epIndex, candEpisodes.length - 1)] ||
+        candEpisodes[0];
+
+      await deleteDownloadedPayloadByKey(buildDownloadedPayloadKey(entry.id, epIndex));
+      const allPayloads = await loadAllDownloadedBatchPayloads();
+      setDownloadedPayloadCount(Object.keys(allPayloads).length);
+
+      updateEntry(entry.id, (prev) => {
+        const nextCandidates = prev.candidates.map((c) =>
+          c.animeId === targetAnimeId
+            ? { ...c, episodeCount: candEpisodes!.length, episodes: candEpisodes }
+            : c
+        );
+        const nextEps = prev.resolvedEpisodes.map((item, i) =>
+          i === epIndex
+            ? {
+                ...item,
+                overrideAnimeId: targetCand.animeId,
+                overrideAnimeTitle: targetCand.animeTitle,
+                overrideSourceHint: targetCand.sourceHint,
+                overrideEpisodeId: matchedTargetEp.episodeId,
+                overrideEpisodeTitle: matchedTargetEp.episodeTitle,
+                downloadStatus: 'pending' as const,
+                downloadError: undefined,
+              }
+            : item
+        );
+        const doneCount = nextEps.filter((e) => e.downloadStatus === 'done').length;
+        return {
+          ...prev,
+          status: doneCount >= nextEps.length && nextEps.length > 0 ? 'done' : 'resolved',
+          candidates: nextCandidates,
+          resolvedEpisodes: nextEps,
+          downloadedCount: doneCount,
+        };
+      });
+
+      onNotify(
+        `已将「${ep.episodeTitle}」单集切换至 ${targetCand.sourceHint}（${matchedTargetEp.episodeTitle}）`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(
+        `单集切换弹幕源失败：${err instanceof Error ? err.message : '请求异常'}`,
+        'error'
+      );
+    } finally {
+      setSwitchingEpKey(null);
+    }
+  };
+
+  /**
+   * Fine-tune which exact episode from the overridden platform maps to this episode
+   */
+  const handleSelectOverrideEpisode = async (
+    entry: BatchMediaEntry,
+    epIndex: number,
+    newOverrideEpisodeId: number
+  ) => {
+    const ep = entry.resolvedEpisodes[epIndex];
+    if (!ep?.overrideAnimeId) return;
+    const cand = entry.candidates.find((c) => c.animeId === ep.overrideAnimeId);
+    const targetEp = cand?.episodes?.find((e) => e.episodeId === newOverrideEpisodeId);
+    if (!targetEp) return;
+
+    await deleteDownloadedPayloadByKey(buildDownloadedPayloadKey(entry.id, epIndex));
+    const allPayloads = await loadAllDownloadedBatchPayloads();
+    setDownloadedPayloadCount(Object.keys(allPayloads).length);
+
+    updateEntry(entry.id, (prev) => {
+      const nextEps = prev.resolvedEpisodes.map((item, i) =>
+        i === epIndex
+          ? {
+              ...item,
+              overrideEpisodeId: targetEp.episodeId,
+              overrideEpisodeTitle: targetEp.episodeTitle,
+              downloadStatus: 'pending' as const,
+              downloadError: undefined,
+            }
+          : item
+      );
+      const doneCount = nextEps.filter((e) => e.downloadStatus === 'done').length;
+      return {
+        ...prev,
+        status: doneCount >= nextEps.length && nextEps.length > 0 ? 'done' : 'resolved',
+        resolvedEpisodes: nextEps,
+        downloadedCount: doneCount,
+      };
+    });
+  };
+
+  /**
+   * Batch resolve selected entries (checkpoint-aware: skips already resolved/done unless forceAll=true)
+   */
+  const handleBatchResolve = async (forceAll = false): Promise<BatchMediaEntry[]> => {
+    const targets = entriesRef.current.filter(
+      (e) =>
+        e.selected &&
+        (forceAll || e.status === 'idle' || e.status === 'error')
+    );
+    if (targets.length === 0) {
+      onNotify(
+        forceAll
+          ? '请先勾选需要匹配的影视条目'
+          : '所有勾选项均已完成匹配，可直接核对平台并点击「确认批量下载」',
+        'info'
+      );
+      return entriesRef.current.filter((e) => e.selected);
+    }
+
+    pauseRequestedRef.current = false;
+    setPausing(false);
     setRunning('resolving');
     const results: BatchMediaEntry[] = [];
     const concurrency = Math.max(1, Math.min(6, settings.batchConcurrency || 3));
 
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
-      while (cursor < targets.length && !abortRef.current) {
-        const item = targets[cursor++];
-        const resolved = await resolveSingleEntry(item);
-        results.push(resolved);
+    const workers = Array.from(
+      { length: Math.min(concurrency, targets.length) },
+      async () => {
+        while (cursor < targets.length && !pauseRequestedRef.current) {
+          const item = targets[cursor++];
+          const resolved = await resolveSingleEntry(item);
+          results.push(resolved);
+        }
       }
-    });
+    );
 
     await Promise.all(workers);
     setRunning('idle');
+    setPausing(false);
 
-    const okCount = results.filter((r) => r.status === 'resolved').length;
+    const okCount = results.filter((r) => r.status === 'resolved' || r.status === 'done').length;
     onNotify(
-      abortRef.current
-        ? `已中止解析，完成 ${okCount}/${targets.length} 项`
-        : `解析完成：成功 ${okCount}/${targets.length} 项`,
+      pauseRequestedRef.current
+        ? `已暂停批量匹配（本轮完成 ${okCount}/${targets.length} 项，已自动保存断点）`
+        : `批量匹配完成：成功 ${okCount}/${targets.length} 项，请核对平台版本（可展开修改单集源）后下载`,
       okCount > 0 ? 'success' : 'error'
     );
     return results;
   };
 
-  const handleBatchDownload = async (preResolved?: BatchMediaEntry[]) => {
-    const sourceList = preResolved || entries;
-    const ready = sourceList.filter(
+  /**
+   * Batch download selected resolved entries with per-episode checkpointing & Pause/Resume
+   */
+  const handleBatchDownload = async (forceRedownload = false) => {
+    const ready = entriesRef.current.filter(
       (e) =>
         e.selected &&
         (e.status === 'resolved' || e.status === 'done') &&
@@ -628,33 +1239,39 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     );
 
     if (ready.length === 0) {
-      onNotify('请先执行「批量匹配解析」，确认已有匹配剧集后再下载', 'error');
+      onNotify('请先执行「1. 批量搜索匹配」，确认已有匹配剧集后再下载', 'error');
       return;
     }
 
-    abortRef.current = false;
+    pauseRequestedRef.current = false;
+    setPausing(false);
     setRunning('downloading');
+
     const format = settings.defaultFormat;
     const meta = getFormatMeta(format);
-    const useZip = settings.batchAsZip;
-    const zip = useZip ? new JSZip() : null;
-    let totalFilesDownloaded = 0;
+    let newlyDownloadedCount = 0;
+    let failedCount = 0;
 
-    for (const entry of ready) {
-      if (abortRef.current) break;
+    for (const entrySnapshot of ready) {
+      if (pauseRequestedRef.current) break;
 
+      const entry =
+        entriesRef.current.find((e) => e.id === entrySnapshot.id) || entrySnapshot;
       const selectedCand = entry.candidates.find(
         (c) => c.animeId === entry.selectedCandidateId
       );
       const animeName = selectedCand?.animeTitle || entry.queryTitle;
 
-      updateEntry(entry.id, {
-        status: 'downloading',
-        downloadedCount: 0,
-        error: undefined,
-      });
-
+      // Direct URL mode
       if (entry.mode === 'url') {
+        if (!forceRedownload && entry.urlDownloadStatus === 'done') {
+          continue;
+        }
+        updateEntry(entry.id, {
+          status: 'downloading',
+          urlDownloadStatus: 'downloading',
+          error: undefined,
+        });
         const fileName = `${sanitizeFileName(entry.queryTitle.slice(0, 60))}.${meta.extension}`;
         const logId = onAddDownloadLog({
           title: entry.queryTitle,
@@ -663,6 +1280,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           status: 'downloading',
         });
         try {
+          const itemCode = entry.fromExcel ? (entry.mediaCode || '').trim() : '';
           const res = await fetchCommentByUrl(profile, {
             endpoint: 'comment',
             url: entry.queryTitle,
@@ -672,6 +1290,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
             assConfig: settings.assConfig,
             iptvConfig: settings.iptvConfig,
             iptvMeta: {
+              code: itemCode || undefined,
               title: entry.queryTitle,
               episode: '直链剧集',
               stem: fileName.replace(/\.[^/.]+$/, ''),
@@ -679,11 +1298,35 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               source: formatProvenanceSource(profile, entry.matchedSource),
             },
           });
-          if (zip) {
-            zip.file(fileName, res.content);
-          } else {
+
+          if (!settings.batchAsZip) {
             triggerBrowserDownload(res.content, fileName, res.mimeType);
           }
+
+          if (typeof res.content === 'string') {
+            const parsed = parseDanmuText(res.rawText || res.content);
+            const payload: DanmuInspectionPayload = {
+              title: entry.queryTitle,
+              subtitle: '直链剧集',
+              sourceLabel: formatProvenanceSource(profile, entry.matchedSource),
+              keyword: entry.queryTitle,
+              videoDuration: res.videoDuration,
+              rawText: res.rawText || res.content,
+              rawFormat: format,
+              items: parsed.items,
+              iptvMeta: res.iptvMeta || parsed.iptvMeta,
+            };
+            await saveDownloadedBatchPayload({
+              key: buildDownloadedPayloadKey(entry.id, 'url'),
+              entryId: entry.id,
+              fileName,
+              mimeType: res.mimeType,
+              rawContent: res.content,
+              payload,
+              downloadedAt: Date.now(),
+            });
+          }
+
           onUpdateDownloadLog(logId, {
             status: 'done',
             count: res.count,
@@ -692,69 +1335,156 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                 ? res.content.size
                 : new Blob([res.content]).size,
           });
-          totalFilesDownloaded++;
-          updateEntry(entry.id, { status: 'done', downloadedCount: 1 });
+          newlyDownloadedCount++;
+          updateEntry(entry.id, {
+            status: 'done',
+            downloadedCount: 1,
+            urlDownloadStatus: 'done',
+            urlDownloadFileName: fileName,
+          });
         } catch (err) {
+          failedCount++;
           const msg = err instanceof Error ? err.message : '直链抓取失败';
           onUpdateDownloadLog(logId, { status: 'error', error: msg });
-          updateEntry(entry.id, { status: 'error', error: msg });
+          updateEntry(entry.id, {
+            status: 'error',
+            urlDownloadStatus: 'error',
+            error: msg,
+          });
         }
         continue;
       }
 
-      let okForEntry = 0;
-      const folder =
-        zip && settings.zipSubfolders
-          ? zip.folder(sanitizeFileName(animeName))
-          : zip;
+      // Series episodes mode
+      const hasPending = entry.resolvedEpisodes.some(
+        (ep) => forceRedownload || ep.downloadStatus !== 'done'
+      );
+      if (!hasPending) {
+        updateEntry(entry.id, {
+          status: 'done',
+          downloadedCount: entry.resolvedEpisodes.length,
+        });
+        continue;
+      }
+
+      updateEntry(entry.id, {
+        status: 'downloading',
+        error: undefined,
+      });
 
       for (let i = 0; i < entry.resolvedEpisodes.length; i++) {
-        if (abortRef.current) break;
-        const ep = entry.resolvedEpisodes[i];
+        if (pauseRequestedRef.current) break;
+
+        const latestEntry =
+          entriesRef.current.find((e) => e.id === entry.id) || entry;
+        const ep = latestEntry.resolvedEpisodes[i];
+        if (!ep) continue;
+        if (!forceRedownload && ep.downloadStatus === 'done') continue;
+
+        const effectiveEpisodeId = ep.overrideEpisodeId ?? ep.episodeId;
+        const effectiveAnimeId = ep.overrideAnimeId ?? selectedCand?.animeId;
+        const effectiveAnimeTitle = ep.overrideAnimeTitle || animeName;
+        const effectiveEpTitle = ep.overrideEpisodeTitle || ep.episodeTitle;
+        const effectiveSourceHint =
+          ep.overrideSourceHint || selectedCand?.sourceHint || latestEntry.matchedSource;
+        const effectiveCode = (
+          ep.mediaCode ||
+          (latestEntry.fromExcel ? latestEntry.mediaCode : '') ||
+          ''
+        ).trim();
+
         const fileName = buildExportFileName(
           settings.filenameTemplate,
           {
             anime: animeName,
             episode: ep.episodeTitle,
             index: i + 1,
-            videoName: VIDEO_EXT_RE.test(entry.queryTitle)
-              ? entry.queryTitle
+            videoName: VIDEO_EXT_RE.test(latestEntry.queryTitle)
+              ? latestEntry.queryTitle
               : undefined,
           },
           format
         );
+
+        updateEntry(entry.id, (prev) => ({
+          ...prev,
+          resolvedEpisodes: prev.resolvedEpisodes.map((item, idx) =>
+            idx === i
+              ? { ...item, downloadStatus: 'downloading', downloadError: undefined }
+              : item
+          ),
+        }));
+
         const logId = onAddDownloadLog({
-          title: `${animeName} · ${ep.episodeTitle}`,
+          title: `${animeName} · ${ep.episodeTitle}${effectiveCode ? ` [${effectiveCode}]` : ''}`,
           fileName,
           format,
           status: 'downloading',
         });
 
         try {
-          const res = await fetchCommentById(profile, ep.episodeId, {
+          const res = await fetchCommentById(profile, effectiveEpisodeId, {
             format,
             duration: settings.includeDurationParam,
             assConfig: settings.assConfig,
             iptvConfig: settings.iptvConfig,
             iptvMeta: {
-              title: animeName,
-              episode: ep.episodeTitle,
+              code: effectiveCode || undefined,
+              title: effectiveAnimeTitle,
+              episode: effectiveEpTitle,
               stem: fileName.replace(/\.[^/.]+$/, ''),
-              animeId: selectedCand?.animeId,
-              episodeId: ep.episodeId,
-              keyword: entry.queryTitle,
-              source: formatProvenanceSource(
-                profile,
-                selectedCand?.sourceHint || entry.matchedSource
-              ),
+              animeId: effectiveAnimeId,
+              episodeId: effectiveEpisodeId,
+              keyword: latestEntry.queryTitle,
+              source: formatProvenanceSource(profile, effectiveSourceHint),
             },
             title: `${animeName} - ${ep.episodeTitle}`,
           });
-          if (folder) {
-            folder.file(fileName, res.content);
-          } else {
+
+          if (!settings.batchAsZip) {
             triggerBrowserDownload(res.content, fileName, res.mimeType);
           }
+
+          if (typeof res.content === 'string') {
+            const parsed = parseDanmuText(res.rawText || res.content);
+            const iptvMetaWithCode = res.iptvMeta
+              ? { ...res.iptvMeta, code: effectiveCode || res.iptvMeta.code || '' }
+              : parsed.iptvMeta
+                ? { ...parsed.iptvMeta, code: effectiveCode || parsed.iptvMeta.code || '' }
+                : effectiveCode
+                  ? {
+                      format: 'iptv-danmu-raw/v1',
+                      code: effectiveCode,
+                      title: effectiveAnimeTitle,
+                      episode: effectiveEpTitle,
+                    }
+                  : undefined;
+
+            const payload: DanmuInspectionPayload = {
+              title: animeName,
+              subtitle: ep.episodeTitle,
+              sourceLabel: formatProvenanceSource(profile, effectiveSourceHint),
+              animeId: effectiveAnimeId,
+              commentId: effectiveEpisodeId,
+              keyword: latestEntry.queryTitle,
+              videoDuration: res.videoDuration,
+              rawText: res.rawText || res.content,
+              rawFormat: format,
+              items: parsed.items,
+              iptvMeta: iptvMetaWithCode,
+            };
+
+            await saveDownloadedBatchPayload({
+              key: buildDownloadedPayloadKey(entry.id, i),
+              entryId: entry.id,
+              fileName,
+              mimeType: res.mimeType,
+              rawContent: res.content,
+              payload,
+              downloadedAt: Date.now(),
+            });
+          }
+
           onUpdateDownloadLog(logId, {
             status: 'done',
             count: res.count,
@@ -763,50 +1493,206 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                 ? res.content.size
                 : new Blob([res.content]).size,
           });
-          okForEntry++;
-          totalFilesDownloaded++;
-          updateEntry(entry.id, { downloadedCount: okForEntry });
+          newlyDownloadedCount++;
+
+          updateEntry(entry.id, (prev) => {
+            const nextEps = prev.resolvedEpisodes.map((item, idx) =>
+              idx === i
+                ? {
+                    ...item,
+                    downloadStatus: 'done' as const,
+                    downloadCount: res.count,
+                    downloadFileName: fileName,
+                    downloadError: undefined,
+                  }
+                : item
+            );
+            return {
+              ...prev,
+              resolvedEpisodes: nextEps,
+              downloadedCount: nextEps.filter((e) => e.downloadStatus === 'done').length,
+            };
+          });
         } catch (err) {
-          onUpdateDownloadLog(logId, {
-            status: 'error',
-            error: err instanceof Error ? err.message : '下载失败',
+          failedCount++;
+          const msg = err instanceof Error ? err.message : '下载失败';
+          onUpdateDownloadLog(logId, { status: 'error', error: msg });
+          updateEntry(entry.id, (prev) => ({
+            ...prev,
+            resolvedEpisodes: prev.resolvedEpisodes.map((item, idx) =>
+              idx === i
+                ? { ...item, downloadStatus: 'error', downloadError: msg }
+                : item
+            ),
+          }));
+        }
+      }
+
+      // Finalize entry status based on episode checkpoints
+      updateEntry(entry.id, (prev) => {
+        const doneCount = prev.resolvedEpisodes.filter((e) => e.downloadStatus === 'done').length;
+        const allDone =
+          prev.resolvedEpisodes.length > 0 && doneCount >= prev.resolvedEpisodes.length;
+        return {
+          ...prev,
+          downloadedCount: doneCount,
+          status: allDone ? 'done' : 'resolved',
+          error:
+            !pauseRequestedRef.current && doneCount === 0
+              ? '该条目所有剧集下载均失败'
+              : undefined,
+        };
+      });
+    }
+
+    const allPayloads = await loadAllDownloadedBatchPayloads();
+    const selectedIdSet = new Set(ready.map((r) => r.id));
+    const selectedPayloadRecords = Object.values(allPayloads).filter((rec) =>
+      selectedIdSet.has(rec.entryId)
+    );
+    setDownloadedPayloadCount(Object.keys(allPayloads).length);
+
+    setRunning('idle');
+    setPausing(false);
+
+    if (pauseRequestedRef.current) {
+      onNotify(
+        `已暂停批量下载（本轮新下载 ${newlyDownloadedCount} 集，已保存断点，点击「继续下载」可续传）`,
+        'info'
+      );
+      return;
+    }
+
+    let generatedZipName: string | undefined;
+    if (settings.batchAsZip && selectedPayloadRecords.length > 0) {
+      const zip = new JSZip();
+      for (const rec of selectedPayloadRecords) {
+        const parentEntry = entriesRef.current.find((e) => e.id === rec.entryId);
+        const selectedCand = parentEntry?.candidates.find(
+          (c) => c.animeId === parentEntry.selectedCandidateId
+        );
+        const folderName = sanitizeFileName(
+          selectedCand?.animeTitle || parentEntry?.queryTitle || rec.payload.title
+        );
+        const folder =
+          settings.zipSubfolders && ready.length > 1 ? zip.folder(folderName) || zip : zip;
+        folder.file(rec.fileName, rec.rawContent);
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      generatedZipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
+      triggerBrowserDownload(blob, generatedZipName, 'application/zip');
+    }
+
+    if (selectedPayloadRecords.length > 0) {
+      const codedCount = selectedPayloadRecords.filter(
+        (r) => Boolean(r.payload.iptvMeta?.code?.trim())
+      ).length;
+      onNotify(
+        generatedZipName
+          ? `批量下载并打包完成：共 ${selectedPayloadRecords.length} 个弹幕文件${failedCount > 0 ? `（失败 ${failedCount} 集）` : ''}`
+          : `批量下载完成：共 ${selectedPayloadRecords.length} 个弹幕文件${failedCount > 0 ? `（失败 ${failedCount} 集）` : ''}`,
+        'success'
+      );
+      setCleanPromptModal({
+        downloadedCount: selectedPayloadRecords.length,
+        codedCount,
+        zipName: generatedZipName,
+      });
+    } else if (failedCount > 0) {
+      onNotify(`批量下载未成功获取任何弹幕（失败 ${failedCount} 集）`, 'error');
+    }
+  };
+
+  /**
+   * Push all downloaded payloads (for selected entries, or all entries if none selected) into CleanerView batch queue
+   */
+  const handleSendDownloadedToCleaner = async (onlySelected = true) => {
+    setSendingToCleaner(true);
+    try {
+      const allPayloads = await loadAllDownloadedBatchPayloads();
+      const selectedIds = new Set(entries.filter((e) => e.selected).map((e) => e.id));
+      const orderedRecords: DownloadedBatchPayloadRecord[] = [];
+
+      // Preserve manifest order + episode order
+      for (const entry of entries) {
+        if (onlySelected && selectedIds.size > 0 && !selectedIds.has(entry.id)) continue;
+        if (entry.mode === 'url') {
+          const rec = allPayloads[buildDownloadedPayloadKey(entry.id, 'url')];
+          if (rec) orderedRecords.push(rec);
+        } else {
+          entry.resolvedEpisodes.forEach((_, idx) => {
+            const rec = allPayloads[buildDownloadedPayloadKey(entry.id, idx)];
+            if (rec) orderedRecords.push(rec);
           });
         }
       }
 
-      updateEntry(entry.id, {
-        status: okForEntry > 0 ? 'done' : 'error',
-        error: okForEntry === 0 ? '所有剧集下载均失败' : undefined,
-      });
-    }
+      if (orderedRecords.length === 0) {
+        onNotify('暂无已下载完成的弹幕文件可导入清洗', 'info');
+        return;
+      }
 
-    if (zip && totalFilesDownloaded > 0) {
-      const blob = await zip.generateAsync({ type: 'blob' });
-      const dateStamp = new Date().toISOString().slice(0, 10);
-      const zipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
-      triggerBrowserDownload(blob, zipName, 'application/zip');
-      onNotify(
-        `批量打包完成：共 ${totalFilesDownloaded} 个弹幕文件（${zipName}）`,
-        'success'
+      setCleanPromptModal(null);
+      onSendBatchToCleaner(
+        orderedRecords.map((r) => ({
+          fileName: r.fileName,
+          payload: r.payload,
+        }))
       );
-    } else if (totalFilesDownloaded > 0) {
-      onNotify(`批量下载完成：共 ${totalFilesDownloaded} 个弹幕文件`, 'success');
+    } finally {
+      setSendingToCleaner(false);
     }
-
-    setRunning('idle');
   };
 
-  const handleOneClickResolveAndDownload = async () => {
-    const resolved = await handleBatchResolve();
-    if (!abortRef.current && resolved.some((r) => r.status === 'resolved')) {
-      await handleBatchDownload(resolved);
+  const handleExportSavedZip = async () => {
+    const allPayloads = await loadAllDownloadedBatchPayloads();
+    const records = Object.values(allPayloads);
+    if (records.length === 0) {
+      onNotify('当前没有已缓存的下载文件可打包', 'info');
+      return;
     }
+    const zip = new JSZip();
+    for (const rec of records) {
+      const parentEntry = entries.find((e) => e.id === rec.entryId);
+      const selectedCand = parentEntry?.candidates.find(
+        (c) => c.animeId === parentEntry.selectedCandidateId
+      );
+      const folderName = sanitizeFileName(
+        selectedCand?.animeTitle || parentEntry?.queryTitle || rec.payload.title
+      );
+      const folder = settings.zipSubfolders ? zip.folder(folderName) || zip : zip;
+      folder.file(rec.fileName, rec.rawContent);
+    }
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const meta = getFormatMeta(settings.defaultFormat);
+    const zipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
+    triggerBrowserDownload(blob, zipName, 'application/zip');
+    onNotify(`已打包导出 ${records.length} 个已下载弹幕文件（${zipName}）`, 'success');
+  };
+
+  const handleClearManifest = async () => {
+    setEntries([]);
+    setSourceFileName(undefined);
+    setExpandedEntryIds({});
+    setDownloadedPayloadCount(0);
+    await clearPersistedBatchManifest();
+    onNotify('已清空批量清单及本地断点缓存', 'info');
+  };
+
+  const handleRemoveEntry = async (entryId: string) => {
+    setEntries((prev) => prev.filter((x) => x.id !== entryId));
+    await deleteDownloadedPayloadsByEntry(entryId);
+    const allPayloads = await loadAllDownloadedBatchPayloads();
+    setDownloadedPayloadCount(Object.keys(allPayloads).length);
   };
 
   const formatMeta = getFormatMeta(settings.defaultFormat);
+  const activeSheet = pendingWorkbook?.sheets[selectedSheetIdx];
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex flex-col h-full min-h-0 relative">
       {/* Top Source Priority & Strategy Bar */}
       <div className="px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shrink-0 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -828,9 +1714,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
             <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md border border-slate-200/80 dark:border-slate-700/80">
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateSettings({ sourcePriorityMode: 'rank' })
-                }
+                onClick={() => onUpdateSettings({ sourcePriorityMode: 'rank' })}
                 className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   settings.sourcePriorityMode === 'rank'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium shadow-xs'
@@ -841,9 +1725,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateSettings({ sourcePriorityMode: 'sequential' })
-                }
+                onClick={() => onUpdateSettings({ sourcePriorityMode: 'sequential' })}
                 className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   settings.sourcePriorityMode === 'sequential'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium shadow-xs'
@@ -915,91 +1797,104 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         )}
       </div>
 
-      {/* Main Split Workspace: Left Import Panel + Right Batch Queue Table */}
+      {/* Main Split Workspace: Left Import Panel + Right Batch Review & Checkpoint Table */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
         {/* Left Import Pane */}
-        <div className="lg:col-span-4 flex flex-col min-h-0 p-5 bg-slate-50/50 dark:bg-[#0D131F] overflow-y-auto space-y-4">
+        <div className="lg:col-span-4 xl:col-span-3 flex flex-col min-h-0 p-5 bg-slate-50/50 dark:bg-[#0D131F] overflow-y-auto space-y-4">
           <div className="space-y-1">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              导入影视名单
+              导入 IPTV 媒资清单
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              每行一条，支持纯剧名、集数范围（如{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                庆余年 | 1-12
-              </code>
-              ）、强制平台（
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                @tencent
-              </code>
-              ）、视频文件名或视频链接。
+              支持导入 Excel（<code className="font-mono">.xlsx/.xls</code>）媒资清单并自动映射{' '}
+              <code className="font-mono">code</code>、片名与集数；导入后的批量下载与清洗会自动将对应{' '}
+              <code className="font-mono">code</code> 写入 IPTV JSON 抬头。
             </p>
           </div>
 
-          <textarea
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-            rows={8}
-            placeholder={`示例格式（每行一条）：\n葬送的芙莉莲\n庆余年 第二季 | 1-12\n赴山海S01E28 @iqiyi\nhttps://v.qq.com/x/cover/...`}
-            className="w-full p-3 text-xs font-mono leading-relaxed bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600 resize-y"
-          />
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleImportText}
-              disabled={!importText.trim()}
-              className="flex-1 h-9 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              <ListPlus className="w-4 h-4" />
-              添加到下载队列
-            </button>
-          </div>
-
-          {/* File Import Dropzone */}
+          {/* Excel / File Import Dropzone (Primary) */}
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
               void handleFileUpload(e.dataTransfer.files);
             }}
-            className="p-4 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900/60 text-center space-y-2"
+            className="p-4 border border-dashed border-blue-300 dark:border-blue-800/80 rounded-lg bg-white dark:bg-slate-900/70 text-center space-y-2.5"
           >
             <input
               ref={fileInputRef}
               type="file"
-              accept=".txt,.csv,.json"
+              accept=".xlsx,.xls,.csv,.txt,.json"
               multiple
-              onChange={(e) => void handleFileUpload(e.target.files)}
+              onChange={(e) => {
+                void handleFileUpload(e.target.files);
+                e.target.value = '';
+              }}
               className="hidden"
             />
-            <FileUp className="w-5 h-5 text-slate-400 mx-auto" />
-            <p className="text-xs text-slate-600 dark:text-slate-300">
-              拖入 <code className="font-mono">.txt</code> /{' '}
-              <code className="font-mono">.csv</code> /{' '}
-              <code className="font-mono">.json</code> 影视名单文件
-            </p>
-            <div className="flex items-center justify-center gap-3 pt-1">
+            <FileSpreadsheet className="w-6 h-6 text-blue-600 dark:text-blue-400 mx-auto" />
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                拖入或选择 Excel 媒资清单
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                支持 <code className="font-mono">.xlsx</code> / <code className="font-mono">.xls</code> /{' '}
+                <code className="font-mono">.csv</code> / <code className="font-mono">.txt</code>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
               >
-                选择本地文件
+                <FileUp className="w-3.5 h-3.5" />
+                导入 Excel / 清单文件
               </button>
-              <span className="text-slate-300 dark:text-slate-700">|</span>
+            </div>
+            <div className="flex items-center justify-center gap-3 pt-1 text-[11px]">
+              <button
+                type="button"
+                onClick={handleDownloadExcelTemplate}
+                className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+              >
+                下载 Excel 模板 (.xlsx)
+              </button>
+              <span className="text-slate-300 dark:text-slate-700">·</span>
               <button
                 type="button"
                 onClick={handleDownloadCsvTemplate}
-                className="text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                className="text-slate-500 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                下载 CSV 模板
+                CSV 模板
               </button>
             </div>
           </div>
 
-          {/* Packaging Options Summary */}
+          {/* Manual Quick Paste */}
+          <div className="space-y-2 pt-2 border-t border-slate-200/80 dark:border-slate-800">
+            <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              或快速粘贴文本名单
+            </div>
+            <textarea
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              rows={5}
+              placeholder={`每行一条：\n庆余年 第二季 | 1-12\n葬送的芙莉莲 | 1-5 @bilibili\n赴山海S01E01 @iqiyi`}
+              className="w-full p-2.5 text-xs font-mono leading-relaxed bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600 resize-y"
+            />
+            <button
+              type="button"
+              onClick={handleImportText}
+              disabled={!importText.trim()}
+              className="w-full h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ListPlus className="w-3.5 h-3.5" />
+              添加到清单队列
+            </button>
+          </div>
+
+          {/* Packaging & Checkpoint Info */}
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-600 dark:text-slate-400">
             <div className="flex items-center justify-between">
               <span>当前默认下载格式</span>
@@ -1012,7 +1907,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               </button>
             </div>
             <label className="flex items-center justify-between cursor-pointer">
-              <span>打包为单个 ZIP 文件</span>
+              <span>批量下载完成后打包 ZIP</span>
               <input
                 type="checkbox"
                 checked={settings.batchAsZip}
@@ -1035,74 +1930,156 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                 />
               </label>
             )}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 leading-relaxed">
+              清单、匹配结果、单集改源及已下载弹幕均自动保存在本地浏览器断点中，刷新或关闭页面后可随时继续。
+            </p>
           </div>
         </div>
 
-        {/* Right Batch Queue Pane */}
-        <div className="lg:col-span-8 flex flex-col min-h-0 bg-white dark:bg-[#111827]">
+        {/* Right Batch Review & Execution Table */}
+        <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-white dark:bg-[#111827]">
           {/* Action Toolbar */}
-          <div className="px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
-            <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              队列共 <strong className="text-slate-900 dark:text-slate-100">{entries.length}</strong> 项 · 已选{' '}
-              <strong className="text-slate-900 dark:text-slate-100">{selectedEntries.length}</strong> 项 · 待下载{' '}
-              <strong className="text-slate-900 dark:text-slate-100">{totalResolvedEpisodes}</strong> 集
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0 bg-slate-50/40 dark:bg-[#0D131F]">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs text-slate-600 dark:text-slate-300 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span>
+                  清单 <strong className="text-slate-900 dark:text-slate-100">{entries.length}</strong> 项
+                </span>
+                <span className="text-slate-300 dark:text-slate-700">·</span>
+                <span>
+                  已匹配 <strong className="text-slate-900 dark:text-slate-100">{stats.resolvedEntriesCount}/{selectedEntries.length}</strong>
+                </span>
+                <span className="text-slate-300 dark:text-slate-700">·</span>
+                <span>
+                  分集下载 <strong className="text-emerald-600 dark:text-emerald-400">{stats.downloadedEpisodes}</strong>/{stats.totalEpisodes}
+                </span>
+                {stats.overriddenEpisodes > 0 && (
+                  <>
+                    <span className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="text-blue-600 dark:text-blue-400 font-medium">
+                      单集改源 {stats.overriddenEpisodes} 集
+                    </span>
+                  </>
+                )}
+              </div>
+              {sourceFileName && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  当前清单：{sourceFileName} · 断点已自动保存
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               {entries.length > 0 && running === 'idle' && (
                 <button
                   type="button"
-                  onClick={() => setEntries([])}
-                  className="h-8 px-2.5 text-xs text-slate-600 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => void handleClearManifest()}
+                  className="h-8 px-2.5 text-xs text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  清空队列
+                  清空清单
                 </button>
               )}
 
               {running !== 'idle' ? (
                 <button
                   type="button"
+                  disabled={pausing}
                   onClick={() => {
-                    abortRef.current = true;
+                    pauseRequestedRef.current = true;
+                    setPausing(true);
                   }}
-                  className="h-8 px-3 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="h-8 px-3.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-70 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Square className="w-3.5 h-3.5" />
-                  停止任务
+                  {pausing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Pause className="w-3.5 h-3.5" />
+                  )}
+                  {pausing
+                    ? '正在保存断点暂停…'
+                    : running === 'resolving'
+                      ? '暂停匹配'
+                      : '暂停下载'}
                 </button>
               ) : (
                 <>
                   <button
                     type="button"
                     disabled={selectedEntries.length === 0}
-                    onClick={() => void handleBatchResolve()}
+                    onClick={() =>
+                      void handleBatchResolve(stats.pendingResolveCount === 0)
+                    }
                     className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Play className="w-3.5 h-3.5" />
-                    1. 批量匹配解析
-                  </button>
-                  <button
-                    type="button"
-                    disabled={totalResolvedEpisodes === 0}
-                    onClick={() => void handleBatchDownload()}
-                    className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {settings.batchAsZip ? (
-                      <FolderArchive className="w-3.5 h-3.5" />
+                    {stats.pendingResolveCount > 0 && stats.resolvedEntriesCount > 0 ? (
+                      <>
+                        <Play className="w-3.5 h-3.5 text-blue-600" />
+                        继续匹配 ({stats.pendingResolveCount})
+                      </>
+                    ) : stats.pendingResolveCount === 0 && selectedEntries.length > 0 ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        重新匹配
+                      </>
                     ) : (
-                      <Download className="w-3.5 h-3.5" />
+                      <>
+                        <Search className="w-3.5 h-3.5" />
+                        1. 批量搜索匹配
+                      </>
                     )}
-                    2. 批量下载
                   </button>
+
                   <button
                     type="button"
-                    disabled={selectedEntries.length === 0}
-                    onClick={() => void handleOneClickResolveAndDownload()}
+                    disabled={stats.totalEpisodes === 0}
+                    onClick={() =>
+                      void handleBatchDownload(stats.pendingDownloadEpisodes === 0)
+                    }
                     className="h-8 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    一键匹配并下载
+                    {stats.downloadedEpisodes > 0 && stats.pendingDownloadEpisodes > 0 ? (
+                      <>
+                        <Play className="w-3.5 h-3.5" />
+                        继续下载 ({stats.pendingDownloadEpisodes} 集)
+                      </>
+                    ) : stats.totalEpisodes > 0 && stats.pendingDownloadEpisodes === 0 ? (
+                      <>
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        重新批量下载
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        2. 确认批量下载 ({stats.totalEpisodes} 集)
+                      </>
+                    )}
                   </button>
+
+                  {downloadedPayloadCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportSavedZip()}
+                        className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <FolderArchive className="w-3.5 h-3.5" />
+                        打包 ZIP
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingToCleaner}
+                        onClick={() => void handleSendDownloadedToCleaner(true)}
+                        className="h-8 px-3.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {sendingToCleaner ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        3. 导入弹幕清洗 ({downloadedPayloadCount})
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -1111,26 +2088,23 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           {/* Queue Data Grid */}
           <div className="flex-1 overflow-y-auto">
             {entries.length === 0 ? (
-              <div className="p-12 text-center space-y-2">
-                <FolderArchive className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto" />
+              <div className="p-12 text-center space-y-2.5">
+                <FileSpreadsheet className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto" />
                 <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                  批量队列为空
+                  批量媒资清单为空
                 </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  在左侧粘贴多行影视名单或拖入 CSV / TXT 文件，系统将按您设置的弹幕来源优先级自动匹配并批量下载。
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                  在左侧导入 IPTV 媒资清单 Excel（含 <code className="font-mono">code</code>、片名、集数），系统将批量搜索并列出每部影片匹配的平台版本，支持展开修改单集弹幕源，确认后断点续传下载并一键转入批量清洗。
                 </p>
               </div>
             ) : (
               <table className="w-full text-left border-collapse">
-                <thead className="sticky top-0 bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
                   <tr>
                     <th className="w-10 px-4 py-2.5">
                       <input
                         type="checkbox"
-                        checked={
-                          entries.length > 0 &&
-                          entries.every((e) => e.selected)
-                        }
+                        checked={entries.length > 0 && entries.every((e) => e.selected)}
                         onChange={(e) => {
                           const checked = e.target.checked;
                           setEntries((prev) =>
@@ -1140,163 +2114,851 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                         className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                       />
                     </th>
-                    <th className="py-2.5">影视名称 / 模式</th>
+                    <th className="py-2.5">片名 / IPTV code</th>
                     <th className="w-28 py-2.5">集数范围</th>
-                    <th className="py-2.5">命中作品与弹幕源</th>
-                    <th className="w-32 py-2.5">状态</th>
-                    <th className="w-16 px-4 py-2.5 text-right">移除</th>
+                    <th className="py-2.5">匹配平台版本与单集源</th>
+                    <th className="w-36 py-2.5">进度与状态</th>
+                    <th className="w-24 px-4 py-2.5 text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-                  {entries.map((item) => (
-                    <tr
-                      key={item.id}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="px-4 py-3 align-top">
-                        <input
-                          type="checkbox"
-                          checked={item.selected}
-                          onChange={(e) =>
-                            updateEntry(item.id, { selected: e.target.checked })
-                          }
-                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-600 mt-0.5"
-                        />
-                      </td>
-                      <td className="py-3 pr-3 align-top">
-                        <div className="font-medium text-sm text-slate-900 dark:text-slate-100 break-all">
-                          {item.queryTitle}
-                        </div>
-                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                          {item.mode === 'url'
-                            ? '直链抓取'
-                            : item.mode === 'match'
-                              ? '文件名智能匹配'
-                              : '番剧关键词搜索'}
-                          {item.explicitSource && (
-                            <>
-                              {' '}
-                              · 指定 @{item.explicitSource}
-                            </>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-3 pr-3 align-top">
-                        {item.mode === 'search' ? (
-                          <input
-                            type="text"
-                            value={item.episodeFilter}
-                            onChange={(e) =>
-                              updateEntry(item.id, {
-                                episodeFilter: e.target.value,
-                              })
-                            }
-                            placeholder="全部"
-                            className="w-24 h-7 px-2 font-mono text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
-                          />
-                        ) : (
-                          <span className="text-slate-400">单集</span>
-                        )}
-                      </td>
-                      <td className="py-3 pr-3 align-top">
-                        {item.candidates.length > 0 ? (
-                          <div className="space-y-1">
-                            <select
-                              value={item.selectedCandidateId}
+                  {entries.map((item) => {
+                    const isExpanded = Boolean(expandedEntryIds[item.id]);
+                    const epCodeCount = item.episodeCodeMap
+                      ? Object.keys(item.episodeCodeMap).length
+                      : 0;
+                    const overrideCount = item.resolvedEpisodes.filter(
+                      (e) => Boolean(e.overrideAnimeId || e.overrideEpisodeId)
+                    ).length;
+
+                    return (
+                      <React.Fragment key={item.id}>
+                        <tr className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors">
+                          <td className="px-4 py-3 align-top">
+                            <input
+                              type="checkbox"
+                              checked={item.selected}
                               onChange={(e) =>
-                                void handleSwitchCandidate(
-                                  item,
-                                  Number(e.target.value)
-                                )
+                                updateEntry(item.id, { selected: e.target.checked })
                               }
-                              className="w-full max-w-[260px] h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
-                            >
-                              {item.candidates.map((c) => (
-                                <option key={c.animeId} value={c.animeId}>
-                                  [{c.sourceHint}] {c.animeTitle}
-                                  {c.episodeCount > 0
-                                    ? ` (${c.episodeCount}集)`
-                                    : ''}
-                                </option>
-                              ))}
-                            </select>
-                            <div className="text-slate-500 dark:text-slate-400 tabular-nums">
-                              将下载 {item.resolvedEpisodes.length} 集
-                              {item.matchedSource
-                                ? ` · 来源 ${item.matchedSource}`
-                                : ''}
+                              className="rounded border-slate-300 text-blue-600 focus:ring-blue-600 mt-0.5"
+                            />
+                          </td>
+
+                          <td className="py-3 pr-3 align-top min-w-0">
+                            {editingEntryId === item.id ? (
+                              <div className="space-y-2 max-w-[300px]">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingTitle}
+                                  onChange={(e) => setEditingTitle(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleResearchSingleEntry(item, {
+                                        queryTitle: editingTitle,
+                                        explicitSource: editingExplicitSource || undefined,
+                                      });
+                                    }
+                                    if (e.key === 'Escape') {
+                                      setEditingEntryId(null);
+                                    }
+                                  }}
+                                  placeholder="输入修改后的片名或关键词…"
+                                  className="w-full h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-blue-500 rounded text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                                />
+                                <div className="flex items-center gap-1.5">
+                                  <select
+                                    value={editingExplicitSource}
+                                    onChange={(e) => setEditingExplicitSource(e.target.value)}
+                                    className="flex-1 min-w-0 h-7 px-2 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                                  >
+                                    <option value="">不指定平台（全平台按优先级搜索）</option>
+                                    {settings.sourcePriority.map((src) => (
+                                      <option key={src.id} value={src.id}>
+                                        仅搜 {src.label} (@{src.id})
+                                      </option>
+                                    ))}
+                                    {editingExplicitSource &&
+                                      !settings.sourcePriority.some(
+                                        (s) => s.id === editingExplicitSource
+                                      ) && (
+                                        <option value={editingExplicitSource}>
+                                          仅搜 @{editingExplicitSource}
+                                        </option>
+                                      )}
+                                  </select>
+                                  {editingExplicitSource && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingExplicitSource('')}
+                                      title="去除指定平台"
+                                      className="h-7 px-2 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 hover:bg-amber-100 dark:hover:bg-amber-950/70 rounded shrink-0 cursor-pointer"
+                                    >
+                                      去平台
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleResearchSingleEntry(item, {
+                                        queryTitle: editingTitle,
+                                        explicitSource: editingExplicitSource || undefined,
+                                      })
+                                    }
+                                    className="h-7 px-2.5 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Search className="w-3 h-3" />
+                                    保存并重搜
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingEntryId(null)}
+                                    className="h-7 px-2 text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 rounded cursor-pointer"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="flex items-start gap-1.5 min-w-0">
+                                  <div
+                                    onDoubleClick={() => {
+                                      if (running === 'idle' && retryingEntryId !== item.id) {
+                                        handleStartEditEntry(item);
+                                      }
+                                    }}
+                                    title="双击可修改片名或平台"
+                                    className="font-medium text-sm text-slate-900 dark:text-slate-100 break-all"
+                                  >
+                                    {item.queryTitle}
+                                  </div>
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  {epCodeCount > 0 ? (
+                                    <span className="font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                                      已绑 {epCodeCount} 集 code
+                                    </span>
+                                  ) : item.mediaCode ? (
+                                    <span className="font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                                      code: {item.mediaCode}
+                                    </span>
+                                  ) : (
+                                    <span>无 code</span>
+                                  )}
+                                  <span>·</span>
+                                  <span>
+                                    {item.mode === 'url'
+                                      ? '直链'
+                                      : item.mode === 'match'
+                                        ? '文件名匹配'
+                                        : '片名搜索'}
+                                  </span>
+                                  {item.explicitSource && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                                        <span>指定 @{item.explicitSource}</span>
+                                        {running === 'idle' && retryingEntryId !== item.id && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleResearchSingleEntry(item, {
+                                                explicitSource: undefined,
+                                              })
+                                            }
+                                            title={`去除指定平台 @${item.explicitSource} 并全平台重新搜索`}
+                                            className="p-0.5 text-amber-600 dark:text-amber-400 hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </td>
+
+                          <td className="py-3 pr-3 align-top">
+                            {item.mode === 'search' ? (
+                              <input
+                                type="text"
+                                disabled={running !== 'idle'}
+                                value={item.episodeFilter}
+                                onChange={(e) =>
+                                  updateEntry(item.id, {
+                                    episodeFilter: e.target.value,
+                                  })
+                                }
+                                placeholder="全部"
+                                className="w-24 h-7 px-2 font-mono text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                              />
+                            ) : (
+                              <span className="text-slate-400">单集</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 pr-3 align-top">
+                            {item.candidates.length > 0 ? (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <select
+                                    disabled={running !== 'idle'}
+                                    value={item.selectedCandidateId}
+                                    onChange={(e) =>
+                                      void handleSwitchCandidate(
+                                        item,
+                                        Number(e.target.value)
+                                      )
+                                    }
+                                    className="max-w-[280px] h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                                  >
+                                    {item.candidates.map((cand) => (
+                                      <option key={cand.animeId} value={cand.animeId}>
+                                        [{cand.sourceHint}] {cand.animeTitle}
+                                        {cand.episodeCount > 0
+                                          ? ` (${cand.episodeCount}集)`
+                                          : ''}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  {item.resolvedEpisodes.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedEntryIds((prev) => ({
+                                          ...prev,
+                                          [item.id]: !prev[item.id],
+                                        }))
+                                      }
+                                      className="h-7 px-2 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronRight className="w-3.5 h-3.5" />
+                                      )}
+                                      {isExpanded
+                                        ? '收起分集'
+                                        : `展开分集 (${item.resolvedEpisodes.length})`}
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                  主平台：{item.matchedSource || '默认源'} · 共{' '}
+                                  {item.resolvedEpisodes.length} 集
+                                  {overrideCount > 0 && (
+                                    <span className="text-blue-600 dark:text-blue-400 font-medium">
+                                      {' '}
+                                      · 已单集改源 {overrideCount} 集
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ) : item.mode === 'url' &&
+                              (item.status === 'resolved' || item.status === 'done') ? (
+                              <span className="text-slate-600 dark:text-slate-300">
+                                直链源（{item.matchedSource || '自动识别'}）
+                              </span>
+                            ) : item.status === 'error' ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={running !== 'idle' || retryingEntryId === item.id}
+                                  onClick={() => handleStartEditEntry(item)}
+                                  className="h-7 px-2.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 hover:bg-blue-100 dark:hover:bg-blue-950/70 disabled:opacity-50 rounded inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                  修改片名重搜
+                                </button>
+                                {item.explicitSource && (
+                                  <button
+                                    type="button"
+                                    disabled={running !== 'idle' || retryingEntryId === item.id}
+                                    onClick={() =>
+                                      void handleResearchSingleEntry(item, {
+                                        explicitSource: undefined,
+                                      })
+                                    }
+                                    className="h-7 px-2.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-50 rounded inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                    去除 @{item.explicitSource} 重搜
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">待搜索匹配</span>
+                            )}
+                          </td>
+
+                          <td className="py-3 pr-3 align-top tabular-nums">
+                            {item.status === 'idle' && (
+                              <span className="text-slate-400">待匹配</span>
+                            )}
+                            {item.status === 'resolving' && (
+                              <span className="inline-flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                匹配中…
+                              </span>
+                            )}
+                            {item.status === 'resolved' && (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  已匹配
+                                </span>
+                                {item.downloadedCount > 0 && (
+                                  <div className="text-[11px] font-mono text-slate-500">
+                                    已下载 {item.downloadedCount}/{item.totalToDownload}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {item.status === 'downloading' && (
+                              <span className="inline-flex items-center gap-1.5 text-blue-600 dark:text-blue-400 font-mono">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                {item.downloadedCount}/{item.totalToDownload}
+                              </span>
+                            )}
+                            {item.status === 'done' && (
+                              <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium font-mono">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                完成 {item.downloadedCount}/{item.totalToDownload || 1}
+                              </span>
+                            )}
+                            {item.status === 'error' && (
+                              <div className="space-y-0.5">
+                                <span
+                                  className="inline-flex items-center gap-1 text-red-600 dark:text-red-400"
+                                  title={item.error}
+                                >
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate max-w-[110px]">
+                                    {item.error || '失败'}
+                                  </span>
+                                </span>
+                                {running === 'idle' && (
+                                  <button
+                                    type="button"
+                                    disabled={retryingEntryId === item.id}
+                                    onClick={() => void handleResearchSingleEntry(item)}
+                                    className="block text-[11px] text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50 cursor-pointer"
+                                  >
+                                    重试匹配
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 text-right align-top whitespace-nowrap">
+                            <div className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={running !== 'idle' || retryingEntryId === item.id}
+                                onClick={() => handleStartEditEntry(item)}
+                                title="修改片名或平台并重搜"
+                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-40 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={running !== 'idle' || retryingEntryId === item.id}
+                                onClick={() => void handleResearchSingleEntry(item)}
+                                title="单独重新搜索匹配"
+                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-40 cursor-pointer"
+                              >
+                                <RefreshCw
+                                  className={`w-3.5 h-3.5 ${
+                                    retryingEntryId === item.id ? 'animate-spin text-blue-600' : ''
+                                  }`}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={running !== 'idle' || retryingEntryId === item.id}
+                                onClick={() => void handleRemoveEntry(item.id)}
+                                title="移除该项"
+                                className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
-                          </div>
-                        ) : item.mode === 'url' && item.status !== 'idle' ? (
-                          <span className="text-slate-600 dark:text-slate-300">
-                            直链单集就绪
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">待解析</span>
+                          </td>
+                        </tr>
+
+                        {/* Expandable Per-Episode Source Override & IPTV Code Drawer */}
+                        {isExpanded && item.resolvedEpisodes.length > 0 && (
+                          <tr className="bg-slate-50/70 dark:bg-[#0B111C]">
+                            <td colSpan={6} className="px-6 py-3">
+                              <div className="space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                  <div className="text-slate-600 dark:text-slate-300 font-medium">
+                                    分集清单与单集弹幕源调整（共 {item.resolvedEpisodes.length} 集）
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={running !== 'idle' || loadingMoreForId === item.id}
+                                    onClick={() => void handleLoadAllPlatformCandidates(item)}
+                                    className="h-6 px-2 text-[11px] font-medium text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {loadingMoreForId === item.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Search className="w-3 h-3" />
+                                    )}
+                                    检索该片更多平台源
+                                  </button>
+                                </div>
+
+                                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-white dark:bg-[#111827]">
+                                  <table className="w-full text-left border-collapse text-[11px]">
+                                    <thead className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                                      <tr>
+                                        <th className="w-12 px-3 py-2 font-mono">#</th>
+                                        <th className="py-2 pr-2">分集名称</th>
+                                        <th className="w-44 py-2 pr-2">IPTV code</th>
+                                        <th className="py-2 pr-2">单集弹幕源（可独立修改）</th>
+                                        <th className="w-28 px-3 py-2 text-right">下载状态</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                                      {item.resolvedEpisodes.map((ep, epIdx) => {
+                                        const epKey = `${item.id}::${epIdx}`;
+                                        const isSwitching = switchingEpKey === epKey;
+                                        const overriddenCand = ep.overrideAnimeId
+                                          ? item.candidates.find(
+                                              (c) => c.animeId === ep.overrideAnimeId
+                                            )
+                                          : undefined;
+
+                                        return (
+                                          <tr
+                                            key={`${ep.episodeId}-${epIdx}`}
+                                            className="hover:bg-slate-50/60 dark:hover:bg-slate-800/20"
+                                          >
+                                            <td className="px-3 py-2 font-mono tabular-nums text-slate-400">
+                                              {epIdx + 1}
+                                            </td>
+                                            <td className="py-2 pr-2 text-slate-800 dark:text-slate-200 font-medium">
+                                              <div className="truncate max-w-[200px]" title={ep.episodeTitle}>
+                                                {ep.episodeTitle}
+                                              </div>
+                                            </td>
+                                            <td className="py-2 pr-2">
+                                              <input
+                                                type="text"
+                                                disabled={running !== 'idle'}
+                                                value={ep.mediaCode || ''}
+                                                onChange={(e) => {
+                                                  const nextCode = e.target.value;
+                                                  updateEntry(item.id, (prev) => ({
+                                                    ...prev,
+                                                    resolvedEpisodes: prev.resolvedEpisodes.map(
+                                                      (row, idx) =>
+                                                        idx === epIdx
+                                                          ? { ...row, mediaCode: nextCode }
+                                                          : row
+                                                    ),
+                                                  }));
+                                                }}
+                                                placeholder="可选填入 code"
+                                                className="w-40 h-6 px-2 font-mono text-[11px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                                              />
+                                            </td>
+                                            <td className="py-2 pr-2">
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                <select
+                                                  disabled={running !== 'idle' || isSwitching}
+                                                  value={
+                                                    ep.overrideAnimeId
+                                                      ? String(ep.overrideAnimeId)
+                                                      : ''
+                                                  }
+                                                  onChange={(e) =>
+                                                    void handleOverrideEpisodeCandidate(
+                                                      item,
+                                                      epIdx,
+                                                      e.target.value
+                                                    )
+                                                  }
+                                                  className={`h-6 px-1.5 text-[11px] rounded border disabled:opacity-60 max-w-[210px] ${
+                                                    ep.overrideAnimeId
+                                                      ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 font-medium'
+                                                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                                                  }`}
+                                                >
+                                                  <option value="">
+                                                    跟随主源（{item.matchedSource || '默认'}）
+                                                  </option>
+                                                  {item.candidates
+                                                    .filter(
+                                                      (c) => c.animeId !== item.selectedCandidateId
+                                                    )
+                                                    .map((cand) => (
+                                                      <option
+                                                        key={cand.animeId}
+                                                        value={String(cand.animeId)}
+                                                      >
+                                                        改用 [{cand.sourceHint}] {cand.animeTitle}
+                                                      </option>
+                                                    ))}
+                                                </select>
+
+                                                {isSwitching && (
+                                                  <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                                                )}
+
+                                                {overriddenCand?.episodes &&
+                                                  overriddenCand.episodes.length > 0 && (
+                                                    <select
+                                                      disabled={running !== 'idle'}
+                                                      value={String(ep.overrideEpisodeId || '')}
+                                                      onChange={(e) =>
+                                                        void handleSelectOverrideEpisode(
+                                                          item,
+                                                          epIdx,
+                                                          Number(e.target.value)
+                                                        )
+                                                      }
+                                                      title="微调目标平台对应的分集"
+                                                      className="h-6 px-1.5 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300 max-w-[160px]"
+                                                    >
+                                                      {overriddenCand.episodes.map((ce) => (
+                                                        <option
+                                                          key={ce.episodeId}
+                                                          value={String(ce.episodeId)}
+                                                        >
+                                                          {ce.episodeTitle}
+                                                        </option>
+                                                      ))}
+                                                    </select>
+                                                  )}
+                                              </div>
+                                            </td>
+                                            <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                                              {ep.downloadStatus === 'done' ? (
+                                                <span className="text-emerald-600 dark:text-emerald-400">
+                                                  已下载
+                                                  {typeof ep.downloadCount === 'number'
+                                                    ? ` (${ep.downloadCount.toLocaleString()})`
+                                                    : ''}
+                                                </span>
+                                              ) : ep.downloadStatus === 'downloading' ? (
+                                                <span className="text-blue-600 dark:text-blue-400">
+                                                  下载中…
+                                                </span>
+                                              ) : ep.downloadStatus === 'error' ? (
+                                                <span
+                                                  className="text-red-600 dark:text-red-400"
+                                                  title={ep.downloadError}
+                                                >
+                                                  失败
+                                                </span>
+                                              ) : (
+                                                <span className="text-slate-400">待下载</span>
+                                              )}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
                         )}
-                      </td>
-                      <td className="py-3 pr-3 align-top">
-                        {item.status === 'idle' && (
-                          <span className="text-slate-500">等待解析</span>
-                        )}
-                        {item.status === 'resolving' && (
-                          <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            解析中
-                          </span>
-                        )}
-                        {item.status === 'resolved' && (
-                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            已匹配
-                          </span>
-                        )}
-                        {item.status === 'downloading' && (
-                          <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-mono tabular-nums">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            {item.downloadedCount}/{item.totalToDownload}
-                          </span>
-                        )}
-                        {item.status === 'done' && (
-                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium tabular-nums">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            已完成 ({item.downloadedCount})
-                          </span>
-                        )}
-                        {item.status === 'error' && (
-                          <span
-                            className="inline-flex items-start gap-1 text-red-600 dark:text-red-400"
-                            title={item.error}
-                          >
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span className="line-clamp-2">
-                              {item.error || '失败'}
-                            </span>
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-right align-top">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEntries((prev) =>
-                              prev.filter((e) => e.id !== item.id)
-                            )
-                          }
-                          className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
-                          title="移除条目"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
           </div>
         </div>
       </div>
+
+      {/* Excel Column Mapping Modal */}
+      {pendingWorkbook && activeSheet && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  确认 Excel 媒资清单列映射
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  文件：{pendingWorkbook.fileName} · 共 {activeSheet.rows.length} 行数据
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingWorkbook(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {pendingWorkbook.sheets.length > 1 && (
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium">
+                    选择工作表：
+                  </span>
+                  <select
+                    value={selectedSheetIdx}
+                    onChange={(e) => {
+                      const nextIdx = Number(e.target.value);
+                      setSelectedSheetIdx(nextIdx);
+                      setExcelMapping(
+                        autoDetectExcelMapping(pendingWorkbook.sheets[nextIdx].headers)
+                      );
+                    }}
+                    className="h-8 px-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    {pendingWorkbook.sheets.map((s, idx) => (
+                      <option key={s.sheetName} value={idx}>
+                        {s.sheetName} ({s.rows.length} 行)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Column Mapping Controls */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium block">
+                    IPTV code 栏
+                  </span>
+                  <select
+                    value={excelMapping.codeCol}
+                    onChange={(e) =>
+                      setExcelMapping((m) => ({ ...m, codeCol: Number(e.target.value) }))
+                    }
+                    className="w-full h-8 px-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    <option value={-1}>（不包含 code 列）</option>
+                    {activeSheet.headers.map((h, i) => (
+                      <option key={i} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium block">
+                    片名 / 剧名栏（必填）
+                  </span>
+                  <select
+                    value={excelMapping.titleCol}
+                    onChange={(e) =>
+                      setExcelMapping((m) => ({ ...m, titleCol: Number(e.target.value) }))
+                    }
+                    className="w-full h-8 px-2 bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    {activeSheet.headers.map((h, i) => (
+                      <option key={i} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium block">
+                    集数 / 集数范围栏
+                  </span>
+                  <select
+                    value={excelMapping.episodeCol}
+                    onChange={(e) =>
+                      setExcelMapping((m) => ({
+                        ...m,
+                        episodeCol: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full h-8 px-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    <option value={-1}>（全集 / 无集数列）</option>
+                    {activeSheet.headers.map((h, i) => (
+                      <option key={i} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium block">
+                    指定平台栏（可选）
+                  </span>
+                  <select
+                    value={excelMapping.sourceCol}
+                    onChange={(e) =>
+                      setExcelMapping((m) => ({
+                        ...m,
+                        sourceCol: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full h-8 px-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    <option value={-1}>（按全局优先级自动选）</option>
+                    {activeSheet.headers.map((h, i) => (
+                      <option key={i} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={excelMapping.groupByTitle}
+                  onChange={(e) =>
+                    setExcelMapping((m) => ({ ...m, groupByTitle: e.target.checked }))
+                  }
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>
+                  同名影片自动合并为一条检索任务，并按集数逐集绑定各自的{' '}
+                  <code className="font-mono">code</code>（推荐，避免重复搜索同一部剧）
+                </span>
+              </label>
+
+              {/* Preview First 6 Rows */}
+              <div className="space-y-1.5">
+                <div className="text-slate-500 dark:text-slate-400">
+                  数据预览（前 {Math.min(6, activeSheet.rows.length)} 行）：
+                </div>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2 font-mono">IPTV code</th>
+                        <th className="px-3 py-2">片名</th>
+                        <th className="px-3 py-2 font-mono">集数</th>
+                        <th className="px-3 py-2">指定平台</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {activeSheet.rows.slice(0, 6).map((row, rIdx) => (
+                        <tr key={rIdx}>
+                          <td className="px-3 py-2 font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                            {excelMapping.codeCol >= 0
+                              ? row[excelMapping.codeCol] || '—'
+                              : '—'}
+                          </td>
+                          <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">
+                            {row[excelMapping.titleCol] || '—'}
+                          </td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {excelMapping.episodeCol >= 0
+                              ? row[excelMapping.episodeCol] || '全部'
+                              : '全部'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-600 dark:text-slate-300">
+                            {excelMapping.sourceCol >= 0
+                              ? row[excelMapping.sourceCol] || '自动优先级'
+                              : '自动优先级'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#0D131F] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingWorkbook(null)}
+                className="h-8 px-3 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmExcelImport}
+                className="h-8 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
+              >
+                确认导入清单
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Post-Download Prompt Modal: Ask whether to batch-import into Cleaner */}
+      {cleanPromptModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden">
+            <div className="p-5 space-y-3">
+              <div className="flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    批量下载已完成，是否立即导入「弹幕清洗」？
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed tabular-nums">
+                    本次共就绪 <strong>{cleanPromptModal.downloadedCount}</strong> 集弹幕文件
+                    {cleanPromptModal.codedCount > 0
+                      ? `（其中 ${cleanPromptModal.codedCount} 集已绑定 IPTV code，清洗成片将自动保留 code 抬头）`
+                      : ''}
+                    。
+                  </p>
+                  {cleanPromptModal.zipName && (
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      已自动导出：{cleanPromptModal.zipName}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                导入「弹幕清洗」批量队列后，支持逐集自动检索影视设定、随时暂停与继续，并自动保存清洗断点。
+              </p>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#0D131F] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCleanPromptModal(null)}
+                className="h-8 px-3 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+              >
+                暂不导入
+              </button>
+              <button
+                type="button"
+                disabled={sendingToCleaner}
+                onClick={() => void handleSendDownloadedToCleaner(true)}
+                className="h-8 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {sendingToCleaner ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                批量导入「弹幕清洗」
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

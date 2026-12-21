@@ -3776,6 +3776,7 @@ export interface CleaningProgressUpdate {
 }
 
 export interface RunCleaningPipelineParams {
+  mediaCode?: string;
   title: string;
   episode: string;
   source?: string;
@@ -3815,6 +3816,7 @@ export async function runDanmakuCleaningPipeline(
 ): Promise<CleaningRunReport> {
   const startedAt = Date.now();
   const {
+    mediaCode,
     title,
     episode,
     source,
@@ -7154,6 +7156,7 @@ export async function runDanmakuCleaningPipeline(
   const iptvSerialized = serializeToIptvRawV1(
     outputItems,
     {
+      code: mediaCode,
       title: title || '未命名作品',
       episode: episode || '第1集',
       source: source || (canUseLlm ? `cleaned:${aiConfig.model}` : 'cleaned:rules'),
@@ -7222,6 +7225,7 @@ export async function runDanmakuCleaningPipeline(
   return {
     runId: `clean-${Date.now()}`,
     createdAt: Date.now(),
+    mediaCode: mediaCode?.trim() || undefined,
     title,
     episode,
     elapsedMs: Date.now() - startedAt,

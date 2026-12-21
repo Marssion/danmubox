@@ -15,6 +15,7 @@ import {
   Globe,
   Layers,
   Loader2,
+  Pause,
   Play,
   RotateCcw,
   Search,
@@ -76,6 +77,8 @@ interface CleanerViewProps {
   initialReport?: CleaningRunReport | null;
   viewReportNonce?: number;
   autoStartNonce?: number;
+  incomingBatchTasks?: Array<{ fileName: string; payload: DanmuInspectionPayload }> | null;
+  incomingBatchNonce?: number;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onLoadSourcePayload: (payload: DanmuInspectionPayload) => void;
@@ -145,6 +148,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
   initialReport = null,
   viewReportNonce = 0,
   autoStartNonce = 0,
+  incomingBatchTasks = null,
+  incomingBatchNonce = 0,
   settings,
   onUpdateSettings,
   onLoadSourcePayload,
@@ -160,6 +165,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
   const batchAbortRef = useRef<AbortController | null>(null);
   const lastAutoStartRef = useRef<number>(0);
   const lastViewReportNonceRef = useRef<number>(0);
+  const lastIncomingBatchNonceRef = useRef<number>(0);
   const autoDraftedKeyRef = useRef<string>('');
   const batchHydratedRef = useRef<boolean>(false);
 
@@ -274,6 +280,34 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [running, batchRunning]);
 
+  // Ingest batch payloads sent over from BatchImportView (IPTV Excel manifest flow)
+  useEffect(() => {
+    if (
+      incomingBatchNonce > 0 &&
+      incomingBatchNonce !== lastIncomingBatchNonceRef.current &&
+      incomingBatchTasks &&
+      incomingBatchTasks.length > 0
+    ) {
+      lastIncomingBatchNonceRef.current = incomingBatchNonce;
+      const now = Date.now();
+      const added: BatchCleanTask[] = incomingBatchTasks.map((item, idx) => ({
+        id: `bclean-imp-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: item.fileName,
+        payload: item.payload,
+        selected: true,
+        status: 'pending',
+        percent: 0,
+        statusText: `待清洗（${item.payload.items.length.toLocaleString()} 条原始弹幕）`,
+      }));
+      setBatchTasks((prev) => [...prev, ...added]);
+      setBatchMode(true);
+      onNotify(
+        `已从批量清单导入 ${added.length} 集弹幕到批量清洗队列（支持随时暂停与断点续洗）`,
+        'success'
+      );
+    }
+  }, [incomingBatchNonce, incomingBatchTasks, onNotify]);
+
   // Report live background cleaning / batch queue status to App sidebar badge
   useEffect(() => {
     if (!onActiveStatusChange) return;
@@ -286,6 +320,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         label: progress ? `${progress.percent}%` : '清洗中',
         running: true,
       });
+    } else if (batchTasks.some((t) => t.status === 'paused')) {
+      const done = batchTasks.filter((t) => t.status === 'done').length;
+      onActiveStatusChange({ label: `已暂停 ${done}/${batchTasks.length}`, running: false });
     } else if (batchTasks.length > 0) {
       onActiveStatusChange({ label: `队列 ${batchTasks.length}`, running: false });
     } else {
@@ -598,10 +635,12 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
   const handleRunBatchCleaning = async () => {
     const queue = batchTasks.filter(
-      (t) => t.selected && (t.status === 'pending' || t.status === 'error')
+      (t) =>
+        t.selected &&
+        (t.status === 'paused' || t.status === 'pending' || t.status === 'error')
     );
     if (queue.length === 0) {
-      onNotify('请先勾选至少一个「待清洗」或「失败」的任务', 'info');
+      onNotify('请先勾选至少一个「待清洗」、「已暂停」或「失败」的任务', 'info');
       return;
     }
 
@@ -688,6 +727,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         });
 
         const result = await runDanmakuCleaningPipeline({
+          mediaCode: task.payload.iptvMeta?.code,
           title,
           episode,
           source: task.payload.iptvMeta?.source || task.payload.sourceLabel,
@@ -725,9 +765,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       } catch (err) {
         if ((err as Error).name === 'AbortError') {
           patchTask(task.id, {
-            status: 'pending',
-            percent: 0,
-            statusText: '已手动停止，可继续运行',
+            status: 'paused',
+            statusText: '已暂停，点击「继续批量清洗」可从当前断点续洗',
           });
           break;
         }
@@ -745,9 +784,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     batchAbortRef.current = null;
     onNotify(
       ctrl.signal.aborted
-        ? `已停止批量清洗（本次完成 ${okCount} 集）`
+        ? `已暂停批量清洗（本次完成 ${okCount} 集，已自动保存断点，可随时继续）`
         : `批量清洗完成：成功 ${okCount} 集${errCount > 0 ? `，失败 ${errCount} 集` : ''}，可一键打包导出 ZIP`,
-      okCount > 0 ? 'success' : 'error'
+      ctrl.signal.aborted ? 'info' : okCount > 0 ? 'success' : 'error'
     );
   };
 
@@ -915,6 +954,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
     try {
       const result = await runDanmakuCleaningPipeline({
+        mediaCode: sourcePayload.iptvMeta?.code,
         title,
         episode,
         source: sourcePayload.iptvMeta?.source || sourcePayload.sourceLabel,
@@ -2040,9 +2080,13 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                       共 {batchTasks.length} 个文件 · 已完成{' '}
-                      {batchTasks.filter((t) => t.status === 'done').length} 集 · 待清洗{' '}
-                      {batchTasks.filter((t) => t.status === 'pending' || t.status === 'error').length} 集
-                      （每集自动联网检索 + 自动 AI 提炼当集简介与关键词，并应用左侧密度与合规规则）
+                      {batchTasks.filter((t) => t.status === 'done').length} 集
+                      {batchTasks.some((t) => t.status === 'paused')
+                        ? ` · 已暂停 ${batchTasks.filter((t) => t.status === 'paused').length} 集`
+                        : ''}
+                      {' · '}待清洗{' '}
+                      {batchTasks.filter((t) => t.status === 'pending' || t.status === 'error').length}{' '}
+                      集（已自动保存断点，支持随时暂停与继续）
                     </p>
                   </div>
 
@@ -2074,25 +2118,37 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       <button
                         type="button"
                         onClick={() => batchAbortRef.current?.abort()}
-                        className="h-8 px-3.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                        className="h-8 px-3.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Square className="w-3.5 h-3.5" />
-                        停止批量清洗
+                        <Pause className="w-3.5 h-3.5" />
+                        暂停批量清洗
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={
-                          batchTasks.filter(
-                            (t) => t.selected && (t.status === 'pending' || t.status === 'error')
-                          ).length === 0
-                        }
-                        onClick={() => void handleRunBatchCleaning()}
-                        className="h-8 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        开始批量清洗
-                      </button>
+                      (() => {
+                        const runnableCount = batchTasks.filter(
+                          (t) =>
+                            t.selected &&
+                            (t.status === 'paused' ||
+                              t.status === 'pending' ||
+                              t.status === 'error')
+                        ).length;
+                        const isResume =
+                          batchTasks.some((t) => t.status === 'paused') ||
+                          (batchTasks.some((t) => t.status === 'done') && runnableCount > 0);
+                        return (
+                          <button
+                            type="button"
+                            disabled={runnableCount === 0}
+                            onClick={() => void handleRunBatchCleaning()}
+                            className="h-8 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            {isResume
+                              ? `继续批量清洗 (${runnableCount})`
+                              : '开始批量清洗'}
+                          </button>
+                        );
+                      })()
                     )}
                   </div>
                 </div>
@@ -2223,8 +2279,16 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               {task.payload.iptvMeta?.title || task.payload.title} ·{' '}
                               {task.payload.iptvMeta?.episode || task.payload.subtitle || '第1集'}
                             </div>
-                            <div className="text-[11px] font-mono text-slate-500 truncate max-w-md mt-0.5">
-                              {task.fileName}
+                            <div className="text-[11px] font-mono text-slate-500 truncate max-w-md mt-0.5 flex items-center gap-2">
+                              {task.payload.iptvMeta?.code && (
+                                <span className="text-blue-600 dark:text-blue-400 tabular-nums shrink-0">
+                                  code: {task.payload.iptvMeta.code}
+                                </span>
+                              )}
+                              {task.payload.iptvMeta?.code && (
+                                <span className="text-slate-300 dark:text-slate-700">·</span>
+                              )}
+                              <span className="truncate">{task.fileName}</span>
                             </div>
                           </td>
                           <td className="py-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 align-top">
@@ -2238,6 +2302,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               {(task.status === 'preparing' || task.status === 'cleaning') && (
                                 <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
                               )}
+                              {task.status === 'paused' && (
+                                <Pause className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                              )}
                               {task.status === 'error' && (
                                 <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
                               )}
@@ -2245,18 +2312,24 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                                 className={
                                   task.status === 'done'
                                     ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                    : task.status === 'error'
-                                      ? 'text-red-600 dark:text-red-400'
-                                      : 'text-slate-600 dark:text-slate-300'
+                                    : task.status === 'paused'
+                                      ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                      : task.status === 'error'
+                                        ? 'text-red-600 dark:text-red-400'
+                                        : 'text-slate-600 dark:text-slate-300'
                                 }
                               >
                                 {task.statusText}
                               </span>
                             </div>
-                            {(task.status === 'preparing' || task.status === 'cleaning') && (
+                            {(task.status === 'preparing' ||
+                              task.status === 'cleaning' ||
+                              (task.status === 'paused' && task.percent > 0)) && (
                               <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                                 <div
-                                  className="h-full bg-blue-600 transition-all duration-300"
+                                  className={`h-full transition-all duration-300 ${
+                                    task.status === 'paused' ? 'bg-amber-500' : 'bg-blue-600'
+                                  }`}
                                   style={{ width: `${task.percent}%` }}
                                 />
                               </div>

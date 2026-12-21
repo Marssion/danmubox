@@ -357,6 +357,10 @@ export function parseDanmuText(rawText: string): ParseDanmuResult {
       }
       iptvMeta = {
         format: data.format,
+        code: typeof data.code === 'string' ? data.code : undefined,
+        review_status: typeof data.review_status === 'string' ? data.review_status : undefined,
+        reviewed: typeof data.reviewed === 'boolean' ? data.reviewed : undefined,
+        reviewed_at: typeof data.reviewed_at === 'string' ? data.reviewed_at : undefined,
         title: data.title,
         episode: data.episode,
         stem: typeof data.stem === 'string' ? data.stem : undefined,
@@ -614,6 +618,7 @@ export function sampleDanmuItems(
 }
 
 export interface IptvSerializeMetaInput {
+  code?: string;
   title: string;
   episode: string;
   stem?: string;
@@ -700,12 +705,14 @@ export function serializeToIptvRawV1(
     return { p, m: c.text };
   });
 
+  const safeCode = typeof metaInput.code === 'string' ? metaInput.code.trim() : '';
   const safeTitle = (metaInput.title || '未命名作品').trim();
   const safeEpisode = (metaInput.episode || '第1集').trim();
   const fetchedAt = metaInput.fetchedAt || formatLocalDateTime();
 
   const payload: Record<string, unknown> = {
     format: IPTV_DANMU_RAW_FORMAT,
+    code: safeCode,
   };
 
   if (config.includeProvenance && metaInput.stem) {
@@ -744,6 +751,7 @@ export function serializeToIptvRawV1(
 
   const meta: IptvRawMeta = {
     format: IPTV_DANMU_RAW_FORMAT,
+    code: safeCode,
     title: safeTitle,
     episode: safeEpisode,
     stem: config.includeProvenance ? metaInput.stem : undefined,
@@ -940,6 +948,379 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
   }
 
   return lines.join('\r\n');
+}
+
+export type OriginalDanmuFileFormat =
+  | 'iptv-raw-v1'
+  | 'ddplay-json'
+  | 'dplayer-json'
+  | 'artplayer-json'
+  | 'danuni-json'
+  | 'generic-json'
+  | 'bili-xml';
+
+export interface DetectedDanmuFileInfo {
+  originalFormat: OriginalDanmuFileFormat;
+  formatLabel: string;
+  items: ParsedDanmuItem[];
+  iptvMeta?: IptvRawMeta;
+  videoDuration?: number;
+  alreadyReviewed: boolean;
+  reviewDetectedBy?: string;
+  reviewedAt?: string;
+  validationError?: string;
+}
+
+const REVIEWED_FILENAME_RE = /(?:^|[\s_\-[【(])已审核(?:$|[\s_\-\]】).])|已审核(?=\.[^.]+$|$)/;
+
+/**
+ * Append "_已审核" to a file name stem (before extension) if not already annotated.
+ */
+export function buildReviewedFileName(originalFileName: string): string {
+  const trimmed = originalFileName.trim() || 'danmu.json';
+  const dotIdx = trimmed.lastIndexOf('.');
+  const stem = dotIdx > 0 ? trimmed.slice(0, dotIdx) : trimmed;
+  const ext = dotIdx > 0 ? trimmed.slice(dotIdx) : '.json';
+  if (REVIEWED_FILENAME_RE.test(trimmed) || stem.includes('已审核')) {
+    return `${stem}${ext}`;
+  }
+  return `${stem}_已审核${ext}`;
+}
+
+/**
+ * Detect original danmaku file format, parse every comment, and determine whether the file
+ * has already been reviewed (via JSON/XML header flags or file title marker).
+ */
+export function detectDanmuFileFormatAndReview(
+  fileName: string,
+  rawText: string
+): DetectedDanmuFileInfo {
+  const parsed = parseDanmuText(rawText);
+  const trimmed = rawText.trim();
+  const hasReviewedFileName =
+    REVIEWED_FILENAME_RE.test(fileName) || fileName.includes('已审核');
+
+  if (parsed.validationError) {
+    return {
+      originalFormat: 'iptv-raw-v1',
+      formatLabel: 'IPTV JSON',
+      items: [],
+      alreadyReviewed: hasReviewedFileName,
+      reviewDetectedBy: hasReviewedFileName ? '文件名含“已审核”' : undefined,
+      validationError: parsed.validationError,
+    };
+  }
+
+  // XML format
+  if (trimmed.startsWith('<')) {
+    const xmlStatusMatch = trimmed.match(/<review_status>\s*([^<]+?)\s*<\/review_status>/i);
+    const xmlTimeMatch = trimmed.match(/<reviewed_at>\s*([^<]+?)\s*<\/reviewed_at>/i);
+    const xmlCommentReviewed = /<!--\s*已审核/.test(trimmed);
+    const headerReviewed =
+      (xmlStatusMatch && xmlStatusMatch[1].includes('已审核')) || xmlCommentReviewed;
+    const alreadyReviewed = Boolean(headerReviewed || hasReviewedFileName);
+    return {
+      originalFormat: 'bili-xml',
+      formatLabel: 'B站标准 XML',
+      items: parsed.items,
+      alreadyReviewed,
+      reviewDetectedBy: headerReviewed
+        ? 'XML 抬头标注已审核'
+        : hasReviewedFileName
+          ? '文件名含“已审核”'
+          : undefined,
+      reviewedAt: xmlTimeMatch ? xmlTimeMatch[1].trim() : undefined,
+    };
+  }
+
+  // JSON formats
+  try {
+    const data = JSON.parse(trimmed);
+    let originalFormat: OriginalDanmuFileFormat = 'generic-json';
+    let formatLabel = 'JSON 弹幕';
+
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      if (data.format === IPTV_DANMU_RAW_FORMAT) {
+        originalFormat = 'iptv-raw-v1';
+        formatLabel = 'IPTV JSON (v1)';
+      } else if (Array.isArray(data.comments)) {
+        originalFormat = 'ddplay-json';
+        formatLabel = '弹弹play JSON';
+      } else if (Array.isArray(data.data)) {
+        originalFormat = 'dplayer-json';
+        formatLabel = 'DPlayer JSON';
+      }
+    } else if (Array.isArray(data)) {
+      const sample = data[0] as Record<string, unknown> | undefined;
+      if (sample && typeof sample.progress === 'number' && 'content' in sample) {
+        originalFormat = 'danuni-json';
+        formatLabel = 'DanUni JSON';
+      } else {
+        originalFormat = 'artplayer-json';
+        formatLabel = 'ArtPlayer JSON';
+      }
+    }
+
+    const headerReviewed = Boolean(
+      data &&
+        typeof data === 'object' &&
+        !Array.isArray(data) &&
+        (data.reviewed === true ||
+          (typeof data.review_status === 'string' && data.review_status.includes('已审核')) ||
+          (typeof data.title === 'string' && data.title.includes('已审核')))
+    );
+    const reviewedAt =
+      data && typeof data === 'object' && !Array.isArray(data) && typeof data.reviewed_at === 'string'
+        ? data.reviewed_at
+        : undefined;
+
+    const alreadyReviewed = Boolean(headerReviewed || hasReviewedFileName);
+
+    return {
+      originalFormat,
+      formatLabel,
+      items: parsed.items,
+      iptvMeta: parsed.iptvMeta,
+      videoDuration: parsed.videoDuration,
+      alreadyReviewed,
+      reviewDetectedBy: headerReviewed
+        ? 'JSON 抬头标注已审核'
+        : hasReviewedFileName
+          ? '文件名含“已审核”'
+          : undefined,
+      reviewedAt,
+    };
+  } catch {
+    return {
+      originalFormat: 'generic-json',
+      formatLabel: '未知格式',
+      items: parsed.items,
+      alreadyReviewed: hasReviewedFileName,
+      reviewDetectedBy: hasReviewedFileName ? '文件名含“已审核”' : undefined,
+    };
+  }
+}
+
+/**
+ * Serialize reviewed danmaku items back into the EXACT original file format,
+ * stamping the JSON/XML header with "已审核" metadata and annotating the saved filename.
+ */
+export function serializeReviewedDanmuInOriginalFormat(params: {
+  originalFileName: string;
+  originalRawText: string;
+  originalFormat: OriginalDanmuFileFormat;
+  items: ParsedDanmuItem[];
+  iptvConfig: IptvExportConfig;
+}): {
+  content: string;
+  fileName: string;
+  mimeType: string;
+  reviewedAt: string;
+} {
+  const { originalFileName, originalRawText, originalFormat, items, iptvConfig } = params;
+  const reviewedAt = formatLocalDateTime();
+  const fileName = buildReviewedFileName(originalFileName);
+  const sorted = [...items].sort((a, b) => a.time - b.time);
+
+  // 1. Bilibili XML
+  if (originalFormat === 'bili-xml') {
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Preserve original non-<d> header tags where possible
+    const chatserverMatch = originalRawText.match(/<chatserver>([\s\S]*?)<\/chatserver>/i);
+    const chatidMatch = originalRawText.match(/<chatid>([\s\S]*?)<\/chatid>/i);
+    const sourceMatch = originalRawText.match(/<source>([\s\S]*?)<\/source>/i);
+    const lines = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      `<!-- 已审核 reviewed_at=${reviewedAt} -->`,
+      '<i>',
+      `  <chatserver>${chatserverMatch ? chatserverMatch[1] : 'danmubox'}</chatserver>`,
+      `  <chatid>${chatidMatch ? chatidMatch[1] : '0'}</chatid>`,
+      '  <mission>0</mission>',
+      `  <maxlimit>${sorted.length}</maxlimit>`,
+      '  <state>0</state>',
+      '  <real_name>0</real_name>',
+      `  <source>${sourceMatch ? sourceMatch[1] : 'k-v'}</source>`,
+      '  <review_status>已审核</review_status>',
+      `  <reviewed_at>${reviewedAt}</reviewed_at>`,
+    ];
+    for (let i = 0; i < sorted.length; i++) {
+      const item = sorted[i];
+      const p = `${item.time.toFixed(2)},${item.mode},25,${item.color},${nowSec},0,${item.uid || '0'},${i + 1}`;
+      lines.push(`  <d p="${p}">${escapeXml(item.text)}</d>`);
+    }
+    lines.push('</i>');
+    return {
+      content: lines.join('\n'),
+      fileName,
+      mimeType: 'application/xml;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  // 2. JSON formats — parse original object to preserve all original header keys & structure
+  let origObj: Record<string, unknown> | null = null;
+  try {
+    const parsedOrig = JSON.parse(originalRawText.trim());
+    if (parsedOrig && typeof parsedOrig === 'object' && !Array.isArray(parsedOrig)) {
+      origObj = parsedOrig as Record<string, unknown>;
+    }
+  } catch {
+    origObj = null;
+  }
+
+  if (originalFormat === 'iptv-raw-v1') {
+    const decimals = iptvConfig.timeDecimals === 2 ? 2 : 3;
+    const maxTextLen = Math.max(1, Math.min(100, iptvConfig.maxTextLength || 100));
+    const comments = sorted
+      .map((item) => {
+        const text = cleanIptvCommentText(item.text, maxTextLen);
+        if (!text) return null;
+        const timeStr = Math.max(0, item.time).toFixed(decimals);
+        const mode = item.mode === 4 || item.mode === 5 ? item.mode : 1;
+        const color =
+          Number.isFinite(item.color) && item.color >= 0 && item.color <= 0xffffff
+            ? Math.floor(item.color)
+            : 16777215;
+        const p = iptvConfig.normalizePlaceholderFields
+          ? `${timeStr},1,25,16777215,0,0,0,0`
+          : `${timeStr},${mode},25,${color},0,0,0,0`;
+        return { p, m: text };
+      })
+      .filter((x): x is { p: string; m: string } => x !== null);
+
+    const nextPayload: Record<string, unknown> = {
+      format: IPTV_DANMU_RAW_FORMAT,
+      code: typeof origObj?.code === 'string' ? origObj.code : '',
+      review_status: '已审核',
+      reviewed: true,
+      reviewed_at: reviewedAt,
+    };
+
+    // Preserve all original header fields in order except comments & already written keys
+    if (origObj) {
+      for (const [k, v] of Object.entries(origObj)) {
+        if (
+          k === 'format' ||
+          k === 'code' ||
+          k === 'review_status' ||
+          k === 'reviewed' ||
+          k === 'reviewed_at' ||
+          k === 'comments' ||
+          k === 'saved'
+        ) {
+          continue;
+        }
+        nextPayload[k] = v;
+      }
+    } else {
+      nextPayload.title = originalFileName.replace(/\.[^/.]+$/, '');
+      nextPayload.episode = '第1集';
+    }
+
+    if (origObj && 'saved' in origObj) {
+      nextPayload.saved = comments.length;
+    } else if (iptvConfig.includeProvenance) {
+      nextPayload.saved = comments.length;
+    }
+
+    nextPayload.comments = comments;
+    return {
+      content: JSON.stringify(nextPayload, null, 2),
+      fileName,
+      mimeType: 'application/json;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  if (originalFormat === 'ddplay-json') {
+    const nextObj: Record<string, unknown> = {
+      review_status: '已审核',
+      reviewed: true,
+      reviewed_at: reviewedAt,
+      ...(origObj || {}),
+      count: sorted.length,
+      comments: sorted.map((item, idx) => ({
+        cid: idx + 1,
+        p: `${item.time.toFixed(2)},${item.mode},${item.color},${item.uid || '0'}`,
+        m: item.text,
+      })),
+    };
+    return {
+      content: JSON.stringify(nextObj, null, 2),
+      fileName,
+      mimeType: 'application/json;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  if (originalFormat === 'dplayer-json') {
+    const nextObj: Record<string, unknown> = {
+      review_status: '已审核',
+      reviewed: true,
+      reviewed_at: reviewedAt,
+      ...(origObj || {}),
+      code: typeof origObj?.code === 'number' ? origObj.code : 0,
+      data: sorted.map((item) => [
+        Number(item.time.toFixed(2)),
+        item.mode === 5 ? 1 : item.mode === 4 ? 2 : 0,
+        item.color,
+        item.uid || '0',
+        item.text,
+      ]),
+    };
+    return {
+      content: JSON.stringify(nextObj, null, 2),
+      fileName,
+      mimeType: 'application/json;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  if (originalFormat === 'danuni-json') {
+    const arr = sorted.map((item, idx) => ({
+      progress: Math.round(item.time * 1000),
+      mode: item.mode === 4 ? 1 : item.mode === 5 ? 2 : 0,
+      color: item.color,
+      senderID: item.uid || '0',
+      DMID: item.id || String(idx + 1),
+      content: item.text,
+    }));
+    return {
+      content: JSON.stringify(arr, null, 2),
+      fileName,
+      mimeType: 'application/json;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  if (originalFormat === 'artplayer-json') {
+    return {
+      content: serializeToArtplayerJson(sorted),
+      fileName,
+      mimeType: 'application/json;charset=utf-8',
+      reviewedAt,
+    };
+  }
+
+  // Generic JSON fallback (object with items/danmaku or ddplay structure)
+  const fallbackObj: Record<string, unknown> = {
+    review_status: '已审核',
+    reviewed: true,
+    reviewed_at: reviewedAt,
+    ...(origObj || {}),
+    count: sorted.length,
+    comments: sorted.map((item, idx) => ({
+      cid: idx + 1,
+      p: `${item.time.toFixed(2)},${item.mode},${item.color},${item.uid || '0'}`,
+      m: item.text,
+    })),
+  };
+  return {
+    content: JSON.stringify(fallbackObj, null, 2),
+    fileName,
+    mimeType: 'application/json;charset=utf-8',
+    reviewedAt,
+  };
 }
 
 export function triggerBrowserDownload(

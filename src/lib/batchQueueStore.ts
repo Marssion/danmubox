@@ -5,7 +5,7 @@ export interface BatchCleanTask {
   fileName: string;
   payload: DanmuInspectionPayload;
   selected: boolean;
-  status: 'pending' | 'preparing' | 'cleaning' | 'done' | 'error';
+  status: 'pending' | 'paused' | 'preparing' | 'cleaning' | 'done' | 'error';
   percent: number;
   statusText: string;
   report?: CleaningRunReport;
@@ -59,14 +59,13 @@ export async function loadPersistedBatchQueue(): Promise<{
           resolve(null);
           return;
         }
-        // Any task that was mid-flight when a page reload occurred is safely reset to pending (checkpoint-resumable)
+        // Any task that was mid-flight when a page reload occurred is safely recovered to paused (checkpoint-resumable)
         const recoveredTasks: BatchCleanTask[] = raw.tasks.map((task) => {
           if (task.status === 'preparing' || task.status === 'cleaning') {
             return {
               ...task,
-              status: 'pending',
-              percent: 0,
-              statusText: '上次刷新中断，点击「开始批量清洗」可继续（支持断点续洗）',
+              status: 'paused',
+              statusText: '上次刷新中断，点击「继续批量清洗」可从断点续洗',
             };
           }
           return task;

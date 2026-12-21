@@ -63,6 +63,10 @@ export interface IptvExportConfig {
 
 export interface IptvRawMeta {
   format: string;
+  code?: string;
+  review_status?: string;
+  reviewed?: boolean;
+  reviewed_at?: string;
   title: string;
   episode: string;
   stem?: string;
@@ -303,10 +307,36 @@ export interface BatchCandidateAnime {
   episodes?: EpisodeItem[];
 }
 
+export interface BatchEpisodeItem extends EpisodeItem {
+  /** IPTV media asset code bound to this episode (populated from Excel manifest) */
+  mediaCode?: string;
+  /** Optional per-episode source override: candidate animeId */
+  overrideAnimeId?: number;
+  /** Optional per-episode source override: candidate animeTitle */
+  overrideAnimeTitle?: string;
+  /** Optional per-episode source override: platform/source label */
+  overrideSourceHint?: string;
+  /** Optional per-episode source override: exact episodeId on overridden platform */
+  overrideEpisodeId?: number;
+  /** Optional per-episode source override: episodeTitle on overridden platform */
+  overrideEpisodeTitle?: string;
+  /** Per-episode download checkpoint state */
+  downloadStatus?: 'pending' | 'downloading' | 'done' | 'error';
+  downloadCount?: number;
+  downloadFileName?: string;
+  downloadError?: string;
+}
+
 export interface BatchMediaEntry {
   id: string;
   rawInput: string;
   queryTitle: string;
+  /** Series-level or single-row IPTV code from Excel manifest */
+  mediaCode?: string;
+  /** Per-episode IPTV code map (1-based episode number -> code) for merged multi-row Excel manifests */
+  episodeCodeMap?: Record<number, string>;
+  /** True when imported from an IPTV Excel manifest so exported IPTV JSON populates the code header */
+  fromExcel?: boolean;
   mode: 'search' | 'match' | 'url';
   episodeFilter: string; // e.g. "" (all), "1-12", "1,3,5", "5"
   explicitSource?: string; // e.g. "tencent" if user wrote "@tencent"
@@ -315,10 +345,13 @@ export interface BatchMediaEntry {
   matchedSource?: string;
   candidates: BatchCandidateAnime[];
   selectedCandidateId?: number;
-  resolvedEpisodes: EpisodeItem[];
+  resolvedEpisodes: BatchEpisodeItem[];
   downloadedCount: number;
   totalToDownload: number;
   error?: string;
+  /** Direct URL mode checkpoint */
+  urlDownloadStatus?: 'pending' | 'downloading' | 'done' | 'error';
+  urlDownloadFileName?: string;
 }
 
 export type EventEmotion =
@@ -549,6 +582,7 @@ export interface ComplianceAuditEntry {
 export interface CleaningRunReport {
   runId: string;
   createdAt?: number;
+  mediaCode?: string;
   title: string;
   episode: string;
   elapsedMs: number;
@@ -618,4 +652,5 @@ export type ActiveTab =
   | 'history'
   | 'favorites'
   | 'local'
+  | 'patch'
   | 'settings';

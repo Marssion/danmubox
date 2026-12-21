@@ -3,9 +3,10 @@ import {
   AlertCircle,
   Bookmark,
   CheckCircle2,
-  Database,
+  ClipboardCheck,
   Download,
   Eye,
+  FileDiff,
   FileVideo,
   FolderArchive,
   History,
@@ -63,7 +64,8 @@ import { InspectorView } from './components/InspectorView';
 import { CleanerView } from './components/CleanerView';
 import { HistoryView } from './components/HistoryView';
 import { FavoritesView } from './components/FavoritesView';
-import { LocalDanmuView } from './components/LocalDanmuView';
+import { DanmuReviewView } from './components/DanmuReviewView';
+import { ReviewPatchView } from './components/ReviewPatchView';
 import { SettingsView } from './components/SettingsView';
 import { DownloadDrawer } from './components/DownloadDrawer';
 
@@ -94,7 +96,8 @@ const NAV_ITEMS: Array<{
   { id: 'match', label: '智能匹配', icon: FileVideo },
   { id: 'direct', label: '链接与分片', icon: Link2 },
   { id: 'favorites', label: '收藏缓存', icon: Bookmark },
-  { id: 'local', label: '本地弹幕库', icon: Database },
+  { id: 'local', label: '弹幕审核管理', icon: ClipboardCheck },
+  { id: 'patch', label: '批注局部修订', icon: FileDiff },
   { id: 'settings', label: '设置与优先级', icon: Settings },
 ];
 
@@ -125,6 +128,23 @@ export default function App() {
     label: string;
     running: boolean;
   } | null>(null);
+  const [batchStatusBadge, setBatchStatusBadge] = useState<{
+    label: string;
+    running: boolean;
+  } | null>(null);
+  const [reviewStatusBadge, setReviewStatusBadge] = useState<{
+    label: string;
+    running: boolean;
+  } | null>(null);
+  const [patchStatusBadge, setPatchStatusBadge] = useState<{
+    label: string;
+    running: boolean;
+  } | null>(null);
+  const [incomingBatchCleanTasks, setIncomingBatchCleanTasks] = useState<Array<{
+    fileName: string;
+    payload: DanmuInspectionPayload;
+  }> | null>(null);
+  const [incomingBatchCleanNonce, setIncomingBatchCleanNonce] = useState(0);
   const [downloadLogs, setDownloadLogs] = useState<DownloadTaskItem[]>(() =>
     loadDownloadHistory()
   );
@@ -426,6 +446,16 @@ export default function App() {
     []
   );
 
+  const handleSendBatchToCleaner = useCallback(
+    (items: Array<{ fileName: string; payload: DanmuInspectionPayload }>) => {
+      if (items.length === 0) return;
+      setIncomingBatchCleanTasks(items);
+      setIncomingBatchCleanNonce((n) => n + 1);
+      setActiveTab('cleaner');
+    },
+    []
+  );
+
   const handleCleaningReportCompleted = useCallback(
     (report: CleaningRunReport, options?: { fromBatch?: boolean }) => {
       reportCacheRef.current.set(report.runId, report);
@@ -573,6 +603,30 @@ export default function App() {
                     <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
                   )}
                   {cleanerStatusBadge.label}
+                </span>
+              )}
+              {item.id === 'batch' && batchStatusBadge && (
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
+                    batchStatusBadge.running
+                      ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {batchStatusBadge.running && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
+                  )}
+                  {batchStatusBadge.label}
+                </span>
+              )}
+              {item.id === 'local' && reviewStatusBadge && (
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                  {reviewStatusBadge.label}
+                </span>
+              )}
+              {item.id === 'patch' && patchStatusBadge && (
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                  {patchStatusBadge.label}
                 </span>
               )}
               {item.id === 'history' &&
@@ -888,17 +942,19 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'batch' && (
+          <div className={activeTab === 'batch' ? 'h-full w-full' : 'hidden'}>
             <BatchImportView
               profile={activeProfile}
               settings={settings}
               onUpdateSettings={updateSettings}
               onOpenSettings={() => setActiveTab('settings')}
+              onSendBatchToCleaner={handleSendBatchToCleaner}
+              onActiveStatusChange={setBatchStatusBadge}
               onAddDownloadLog={addDownloadLog}
               onUpdateDownloadLog={updateDownloadLog}
               onNotify={notify}
             />
-          )}
+          </div>
 
           {activeTab === 'match' && (
             <MatchView
@@ -938,6 +994,8 @@ export default function App() {
               initialReport={viewedCleanerReport}
               viewReportNonce={viewReportNonce}
               autoStartNonce={autoStartCleanerNonce}
+              incomingBatchTasks={incomingBatchCleanTasks}
+              incomingBatchNonce={incomingBatchCleanNonce}
               settings={settings}
               onUpdateSettings={updateSettings}
               onLoadSourcePayload={(payload) => {
@@ -971,9 +1029,21 @@ export default function App() {
             <FavoritesView profile={activeProfile} onNotify={notify} />
           )}
 
-          {activeTab === 'local' && (
-            <LocalDanmuView profile={activeProfile} onNotify={notify} />
-          )}
+          <div className={activeTab === 'local' ? 'h-full w-full' : 'hidden'}>
+            <DanmuReviewView
+              settings={settings}
+              onActiveStatusChange={setReviewStatusBadge}
+              onNotify={notify}
+            />
+          </div>
+
+          <div className={activeTab === 'patch' ? 'h-full w-full' : 'hidden'}>
+            <ReviewPatchView
+              settings={settings}
+              onActiveStatusChange={setPatchStatusBadge}
+              onNotify={notify}
+            />
+          </div>
 
           {activeTab === 'settings' && (
             <SettingsView
