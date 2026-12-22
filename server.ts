@@ -1185,14 +1185,45 @@ async function startServer() {
     return base || profile.cardSubtitle || '';
   }
 
+  function extractChineseOrDigitSeason(text: string): number | undefined {
+    const cnMap: Record<string, number> = {
+      一: 1,
+      二: 2,
+      三: 3,
+      四: 4,
+      五: 5,
+      六: 6,
+      七: 7,
+      八: 8,
+      九: 9,
+      十: 10,
+    };
+    const m1 = text.match(/第\s*([1-9]\d?|[一二三四五六七八九十])\s*[季期]/);
+    if (m1) {
+      return cnMap[m1[1]] ?? Number(m1[1]);
+    }
+    const m2 = text.match(/\b(?:season|s)\s*0?([1-9]\d?)(?:\b|[Ee]\d)/i);
+    if (m2) {
+      return Number(m2[1]);
+    }
+    const m3 = text.match(/(?:^|\s)(?:II|Ⅱ)\s*$/);
+    if (m3) return 2;
+    const m4 = text.match(/(?:^|\s)(?:III|Ⅲ)\s*$/);
+    if (m4) return 3;
+    return undefined;
+  }
+
   function parseCleanMediaQuery(rawTitle: string, rawEpisode?: string): {
     query: string;
+    baseQuery: string;
     year?: string;
+    seasonNumber?: number;
     hintType?: 'tv' | 'movie' | 'anime';
   } {
     const combined = `${rawTitle || ''} ${rawEpisode || ''}`;
     const yearMatch = combined.match(/(?:^|[^\d])(19\d{2}|20[0-3]\d)(?:[^\d]|$)/);
     const year = yearMatch ? yearMatch[1] : undefined;
+    const seasonNumber = extractChineseOrDigitSeason(rawTitle || '') ?? extractChineseOrDigitSeason(rawEpisode || '');
 
     let hintType: 'tv' | 'movie' | 'anime' | undefined;
     if (/(动漫|动画|国漫|日漫|番剧|2D动漫|3D动漫|OVA|第\d+话)/i.test(combined)) {
@@ -1219,13 +1250,28 @@ async function startServer() {
     if (q.includes(' - ')) {
       q = q.split(' - ')[0].trim();
     }
-    return { query: q || (rawTitle || '').trim(), year, hintType };
+    const baseQuery = q
+      .replace(/\s*第\s*(?:[1-9]\d?|[一二三四五六七八九十])\s*[季期]\s*/g, ' ')
+      .replace(/\s*\b(?:season|s)\s*0?[1-9]\d?\b\s*/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const resolvedQuery = q || (rawTitle || '').trim();
+    // For Season 1 queries, stripping "第1季" avoids search engines ranking "第二季" above the base Season 1 title
+    const searchQuery = seasonNumber === 1 && baseQuery.length >= 2 ? baseQuery : resolvedQuery;
+    return {
+      query: searchQuery,
+      baseQuery: baseQuery || resolvedQuery,
+      year,
+      seasonNumber,
+      hintType,
+    };
   }
 
   async function lookupFromDouban(
     query: string,
     year?: string,
-    hintType?: 'tv' | 'movie' | 'anime'
+    hintType?: 'tv' | 'movie' | 'anime',
+    seasonNumber?: number
   ): Promise<(Partial<ServerMediaProfile> & { doubanId?: string }) | null> {
     try {
       const suggestUrl = `https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(query)}`;
@@ -1260,8 +1306,25 @@ async function startServer() {
           else if (nTitle.startsWith(nQuery) || nQuery.startsWith(nTitle)) score += 60;
           else if (nTitle.includes(nQuery) || nQuery.includes(nTitle)) score += 35;
 
-          if (year && it.year === year) score += 45;
-          else if (year && it.year && Math.abs(Number(it.year) - Number(year)) <= 1) score += 18;
+          const candSeason = extractChineseOrDigitSeason(`${it.title || ''} ${it.sub_title || ''}`);
+          if (seasonNumber !== undefined) {
+            if (seasonNumber === 1) {
+              if (candSeason && candSeason >= 2) score -= 120;
+              else score += 35;
+            } else {
+              if (candSeason === seasonNumber) score += 85;
+              else score -= 80;
+            }
+          } else if (candSeason && candSeason >= 2) {
+            score -= 35;
+          }
+
+          if (year && it.year) {
+            const diff = Math.abs(Number(it.year) - Number(year));
+            if (diff === 0) score += 55;
+            else if (diff === 1) score += 18;
+            else if (diff >= 2) score -= 45;
+          }
 
           const hasEp = Boolean(it.episode && Number(it.episode) > 0);
           if (hintType === 'tv' && hasEp) score += 20;
@@ -1485,10 +1548,14 @@ async function startServer() {
 
   async function lookupFromBangumi(
     query: string,
-    episodeNumber?: number
+    episodeNumber?: number,
+    year?: string,
+    seasonNumber?: number,
+    baseQuery?: string
   ): Promise<(Partial<ServerMediaProfile> & { bgmId?: number }) | null> {
     try {
-      const url = `https://api.bgm.tv/search/subject/${encodeURIComponent(query)}?type=2&responseGroup=large&max_results=3`;
+      const searchTerm = baseQuery && seasonNumber === 1 ? baseQuery : query;
+      const url = `https://api.bgm.tv/search/subject/${encodeURIComponent(searchTerm)}?type=2&responseGroup=large&max_results=10`;
       const res = await fetch(url, {
         headers: { 'User-Agent': 'DanmuBoxMediaLookup/1.0 (https://danmubox.app)' },
         signal: AbortSignal.timeout(4500),
@@ -1504,7 +1571,59 @@ async function startServer() {
           eps_count?: number;
         }>;
       };
-      const first = data?.list?.[0];
+      const candidates = (data?.list || []).filter((it) => it && (it.name_cn || it.name));
+      if (candidates.length === 0) return null;
+
+      const norm = (s: string) => s.toLowerCase().replace(/[\s·:：\-—《》()（）「」]/g, '');
+      const nTarget = norm(searchTerm);
+      const nBase = norm(baseQuery || query);
+
+      const scored = candidates
+        .map((it) => {
+          let score = 0;
+          const cn = it.name_cn || '';
+          const orig = it.name || '';
+          const nCn = norm(cn);
+          const nOrig = norm(orig);
+          if (nCn === nTarget || nCn === nBase) score += 100;
+          else if (nCn.startsWith(nBase) || nBase.startsWith(nCn)) score += 55;
+          else if (nCn.includes(nBase) || nOrig.includes(nBase)) score += 25;
+
+          const candSeason = extractChineseOrDigitSeason(`${cn} ${orig}`);
+          const isSpecialOrSpinOff = /(?:剧场版|总集篇|特别篇|OVA|OAD|SP|ミニアニメ|短片|番外)/i.test(
+            `${cn} ${orig}`
+          );
+          if (isSpecialOrSpinOff) score -= 50;
+
+          if (seasonNumber !== undefined) {
+            if (seasonNumber === 1) {
+              if (candSeason && candSeason >= 2) score -= 140;
+              else score += 45;
+            } else {
+              if (candSeason === seasonNumber) score += 95;
+              else score -= 90;
+            }
+          } else if (candSeason && candSeason >= 2) {
+            score -= 40;
+          }
+
+          const candYear = it.air_date ? it.air_date.slice(0, 4) : '';
+          if (year && candYear) {
+            const diff = Math.abs(Number(candYear) - Number(year));
+            if (diff === 0) score += 70;
+            else if (diff === 1) score += 22;
+            else if (diff >= 2) score -= 55;
+          }
+
+          if (it.summary && it.summary.trim().length >= 15) score += 18;
+          if (it.eps_count && it.eps_count >= 4) score += 15;
+          if (episodeNumber && it.eps_count && it.eps_count >= episodeNumber) score += 12;
+
+          return { it, score };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      const first = scored[0]?.it;
       if (!first || !first.summary) return null;
 
       let episodeTitle: string | undefined;
@@ -1573,9 +1692,9 @@ async function startServer() {
         return;
       }
 
-      const { query, year, hintType } = parseCleanMediaQuery(rawTitle, episode);
+      const { query, baseQuery, year, seasonNumber, hintType } = parseCleanMediaQuery(rawTitle, episode);
       const { episodeNumber, episodeHeadline } = parseEpisodeInfo(rawTitle, episode);
-      const cacheKey = `${query}|${year || ''}|${hintType || ''}|${episodeNumber || ''}|${episodeHeadline || ''}`;
+      const cacheKey = `${query}|s${seasonNumber || ''}|${year || ''}|${hintType || ''}|${episodeNumber || ''}|${episodeHeadline || ''}`;
       if (!forceRefresh) {
         const cached = mediaLookupCache.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
@@ -1585,15 +1704,19 @@ async function startServer() {
       }
 
       const [douban, wiki, baike, bgm] = await Promise.all([
-        lookupFromDouban(query, year, hintType),
-        lookupFromWikipediaZh(query, hintType),
-        lookupFromBaiduBaike(query),
-        hintType === 'anime' ? lookupFromBangumi(query, episodeNumber) : Promise.resolve(null),
+        lookupFromDouban(query, year, hintType, seasonNumber),
+        lookupFromWikipediaZh(baseQuery || query, hintType),
+        lookupFromBaiduBaike(baseQuery || query),
+        hintType === 'anime'
+          ? lookupFromBangumi(query, episodeNumber, year, seasonNumber, baseQuery)
+          : Promise.resolve(null),
       ]);
 
       // If anime wasn't hinted but Douban missed, try Bangumi as secondary fallback
       const bgmFallback =
-        !douban && !baike && !bgm ? await lookupFromBangumi(query, episodeNumber) : bgm;
+        !douban && !baike && !bgm
+          ? await lookupFromBangumi(query, episodeNumber, year, seasonNumber, baseQuery)
+          : bgm;
 
       // Prevent a live-action remake from overwriting an anime title when hintType === 'anime'
       const doubanIsMismatchedLiveAction =
@@ -1715,6 +1838,409 @@ async function startServer() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '影视信息检索失败';
       res.status(500).json({ error: message, latencyMs: Date.now() - startedAt });
+    }
+  });
+
+  // ============================================================
+  // Durable Local Disk Persistence for Processing History
+  // Survives page refreshes, server restarts, and Electron packaging
+  // ============================================================
+  const DATA_DIR = path.resolve(
+    (process.env.DANMUBOX_DATA_DIR || '').trim() || path.join(__dirname, 'data')
+  );
+  const HISTORY_DIR = path.join(DATA_DIR, 'history');
+  const REPORTS_DIR = path.join(HISTORY_DIR, 'reports');
+  const DOWNLOADS_FILE = path.join(HISTORY_DIR, 'downloads.json');
+  const CLEANING_FILE = path.join(HISTORY_DIR, 'cleaning.json');
+  const MAX_DOWNLOAD_HISTORY = 500;
+  const MAX_CLEANING_HISTORY = 300;
+  const SAFE_RUN_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/;
+
+  const ensureHistoryDirs = () => {
+    fs.mkdirSync(REPORTS_DIR, { recursive: true });
+  };
+
+  const resolveReportFilePath = (runId: unknown): string | null => {
+    if (typeof runId !== 'string' || !SAFE_RUN_ID_RE.test(runId)) {
+      return null;
+    }
+    const baseDir = path.resolve(REPORTS_DIR);
+    const resolved = path.resolve(baseDir, `${runId}.json`);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      return null;
+    }
+    return resolved;
+  };
+
+  const atomicWriteJson = (filePath: string, payload: unknown) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  };
+
+  const readJsonFileSafe = <T,>(filePath: string, fallback: T): T => {
+    try {
+      if (!fs.existsSync(filePath)) return fallback;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+
+  const normalizeDownloadList = (
+    raw: unknown,
+    markInterruptedAsError: boolean
+  ): Array<Record<string, unknown>> => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: Array<Record<string, unknown>> = [];
+    for (const item of raw) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.id !== 'string' || item.id.length === 0 || item.id.length > 160) {
+        continue;
+      }
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      const copy = { ...item };
+      if (markInterruptedAsError && copy.status === 'downloading') {
+        copy.status = 'error';
+        copy.error =
+          typeof copy.error === 'string' && copy.error.trim()
+            ? copy.error
+            : '上次会话中断';
+      }
+      out.push(copy);
+      if (out.length >= MAX_DOWNLOAD_HISTORY) break;
+    }
+    return out;
+  };
+
+  const normalizeCleaningList = (raw: unknown): Array<Record<string, unknown>> => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: Array<Record<string, unknown>> = [];
+    for (const item of raw) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.runId !== 'string' || !SAFE_RUN_ID_RE.test(item.runId)) {
+        continue;
+      }
+      if (seen.has(item.runId)) continue;
+      seen.add(item.runId);
+      out.push(item);
+      if (out.length >= MAX_CLEANING_HISTORY) break;
+    }
+    return out;
+  };
+
+  const listCachedReportIds = (): string[] => {
+    try {
+      ensureHistoryDirs();
+      const files = fs.readdirSync(REPORTS_DIR);
+      const ids: string[] = [];
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        const runId = file.slice(0, -5);
+        if (SAFE_RUN_ID_RE.test(runId)) {
+          ids.push(runId);
+        }
+      }
+      return ids;
+    } catch {
+      return [];
+    }
+  };
+
+  // Ensure data directories exist at boot
+  try {
+    ensureHistoryDirs();
+  } catch (err) {
+    console.warn('[history] Failed to initialize data directory:', err);
+  }
+
+  app.get('/api/history/state', (_req: Request, res: Response) => {
+    try {
+      ensureHistoryDirs();
+      const downloadHistory = normalizeDownloadList(
+        readJsonFileSafe(DOWNLOADS_FILE, []),
+        true
+      );
+      const cleaningHistory = normalizeCleaningList(
+        readJsonFileSafe(CLEANING_FILE, [])
+      );
+      const cachedReportIds = listCachedReportIds();
+      res.json({
+        ok: true,
+        persistenceMode: 'disk',
+        downloadHistory,
+        cleaningHistory,
+        cachedReportIds,
+      });
+    } catch {
+      res.status(500).json({ error: '读取本地处理记录失败' });
+    }
+  });
+
+  app.put('/api/history/downloads', (req: Request, res: Response) => {
+    try {
+      const items = (req.body as { items?: unknown })?.items;
+      if (!Array.isArray(items)) {
+        res.status(400).json({ error: '无效的下载记录列表' });
+        return;
+      }
+      const normalized = normalizeDownloadList(items, false);
+      atomicWriteJson(DOWNLOADS_FILE, normalized);
+      res.json({ ok: true, count: normalized.length });
+    } catch {
+      res.status(500).json({ error: '保存下载记录失败' });
+    }
+  });
+
+  app.delete('/api/history/downloads/:id', (req: Request, res: Response) => {
+    try {
+      const targetId = String(req.params.id || '').trim();
+      if (!targetId || targetId.length > 160) {
+        res.status(400).json({ error: '无效的下载记录 ID' });
+        return;
+      }
+      const existing = normalizeDownloadList(
+        readJsonFileSafe(DOWNLOADS_FILE, []),
+        false
+      );
+      const next = existing.filter((item) => item.id !== targetId);
+      atomicWriteJson(DOWNLOADS_FILE, next);
+      res.json({ ok: true, count: next.length });
+    } catch {
+      res.status(500).json({ error: '删除下载记录失败' });
+    }
+  });
+
+  app.delete('/api/history/downloads', (_req: Request, res: Response) => {
+    try {
+      atomicWriteJson(DOWNLOADS_FILE, []);
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: '清空下载记录失败' });
+    }
+  });
+
+  app.post('/api/history/cleaning', (req: Request, res: Response) => {
+    try {
+      const body = req.body as { summary?: unknown; report?: unknown };
+      if (!isPlainObject(body?.summary)) {
+        res.status(400).json({ error: '缺少清洗记录摘要' });
+        return;
+      }
+      const runId = body.summary.runId;
+      const reportPath = resolveReportFilePath(runId);
+      if (!reportPath || typeof runId !== 'string') {
+        res.status(400).json({ error: '无效的清洗任务 runId' });
+        return;
+      }
+
+      ensureHistoryDirs();
+      if (isPlainObject(body.report) && body.report.runId === runId) {
+        atomicWriteJson(reportPath, body.report);
+      }
+
+      const existing = normalizeCleaningList(
+        readJsonFileSafe(CLEANING_FILE, [])
+      );
+      const merged = [
+        body.summary,
+        ...existing.filter((item) => item.runId !== runId),
+      ];
+      const kept = merged.slice(0, MAX_CLEANING_HISTORY);
+      const evicted = merged.slice(MAX_CLEANING_HISTORY);
+      atomicWriteJson(CLEANING_FILE, kept);
+
+      for (const oldRec of evicted) {
+        const oldPath = resolveReportFilePath(oldRec.runId);
+        if (oldPath && fs.existsSync(oldPath)) {
+          try {
+            fs.unlinkSync(oldPath);
+          } catch {
+            // ignore unlink error for evicted report
+          }
+        }
+      }
+
+      res.json({ ok: true, runId, count: kept.length });
+    } catch {
+      res.status(500).json({ error: '保存清洗记录失败' });
+    }
+  });
+
+  app.post('/api/history/migrate', (req: Request, res: Response) => {
+    try {
+      ensureHistoryDirs();
+      const body = req.body as {
+        downloads?: unknown;
+        cleaning?: unknown;
+        reports?: unknown;
+      };
+
+      const diskDownloads = normalizeDownloadList(
+        readJsonFileSafe(DOWNLOADS_FILE, []),
+        true
+      );
+      const incomingDownloads = normalizeDownloadList(body?.downloads, true);
+      const downloadMap = new Map<string, Record<string, unknown>>();
+      for (const item of diskDownloads) {
+        downloadMap.set(String(item.id), item);
+      }
+      let migratedDownloads = 0;
+      for (const item of incomingDownloads) {
+        const id = String(item.id);
+        if (!downloadMap.has(id)) {
+          downloadMap.set(id, item);
+          migratedDownloads++;
+        }
+      }
+      const mergedDownloads = Array.from(downloadMap.values())
+        .sort(
+          (a, b) =>
+            (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
+        )
+        .slice(0, MAX_DOWNLOAD_HISTORY);
+      if (migratedDownloads > 0 || !fs.existsSync(DOWNLOADS_FILE)) {
+        atomicWriteJson(DOWNLOADS_FILE, mergedDownloads);
+      }
+
+      const diskCleaning = normalizeCleaningList(
+        readJsonFileSafe(CLEANING_FILE, [])
+      );
+      const incomingCleaning = normalizeCleaningList(body?.cleaning);
+      const cleaningMap = new Map<string, Record<string, unknown>>();
+      for (const item of diskCleaning) {
+        cleaningMap.set(String(item.runId), item);
+      }
+      let migratedCleaning = 0;
+      for (const item of incomingCleaning) {
+        const runId = String(item.runId);
+        if (!cleaningMap.has(runId)) {
+          cleaningMap.set(runId, item);
+          migratedCleaning++;
+        }
+      }
+      const mergedCleaning = Array.from(cleaningMap.values())
+        .sort(
+          (a, b) =>
+            (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)
+        )
+        .slice(0, MAX_CLEANING_HISTORY);
+      if (migratedCleaning > 0 || !fs.existsSync(CLEANING_FILE)) {
+        atomicWriteJson(CLEANING_FILE, mergedCleaning);
+      }
+
+      let migratedReports = 0;
+      if (isPlainObject(body?.reports)) {
+        for (const [runId, reportObj] of Object.entries(body.reports)) {
+          if (!isPlainObject(reportObj)) continue;
+          const reportPath = resolveReportFilePath(runId);
+          if (!reportPath) continue;
+          if (!fs.existsSync(reportPath)) {
+            atomicWriteJson(reportPath, reportObj);
+            migratedReports++;
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        persistenceMode: 'disk',
+        downloadHistory: mergedDownloads,
+        cleaningHistory: mergedCleaning,
+        cachedReportIds: listCachedReportIds(),
+        migratedDownloads,
+        migratedCleaning,
+        migratedReports,
+      });
+    } catch {
+      res.status(500).json({ error: '迁移历史记录到本机磁盘失败' });
+    }
+  });
+
+  app.get('/api/history/reports/:runId', (req: Request, res: Response) => {
+    try {
+      const reportPath = resolveReportFilePath(req.params.runId);
+      if (!reportPath) {
+        res.status(400).json({ error: '无效的报告 ID' });
+        return;
+      }
+      if (!fs.existsSync(reportPath)) {
+        res.status(404).json({ error: '未找到该条完整清洗报告' });
+        return;
+      }
+      const raw = fs.readFileSync(reportPath, 'utf8');
+      const report = JSON.parse(raw);
+      res.json({ ok: true, report });
+    } catch {
+      res.status(500).json({ error: '读取完整清洗报告失败' });
+    }
+  });
+
+  app.delete('/api/history/cleaning/:runId', (req: Request, res: Response) => {
+    try {
+      const runId = String(req.params.runId || '');
+      const reportPath = resolveReportFilePath(runId);
+      if (!reportPath) {
+        res.status(400).json({ error: '无效的清洗任务 runId' });
+        return;
+      }
+      const existing = normalizeCleaningList(
+        readJsonFileSafe(CLEANING_FILE, [])
+      );
+      const next = existing.filter((item) => item.runId !== runId);
+      atomicWriteJson(CLEANING_FILE, next);
+      if (fs.existsSync(reportPath)) {
+        try {
+          fs.unlinkSync(reportPath);
+        } catch {
+          // ignore unlink error
+        }
+      }
+      res.json({ ok: true, count: next.length });
+    } catch {
+      res.status(500).json({ error: '删除清洗记录失败' });
+    }
+  });
+
+  app.delete('/api/history/cleaning', (_req: Request, res: Response) => {
+    try {
+      ensureHistoryDirs();
+      atomicWriteJson(CLEANING_FILE, []);
+      const baseDir = path.resolve(REPORTS_DIR);
+      const files = fs.readdirSync(baseDir);
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        const target = path.resolve(baseDir, file);
+        if (target.startsWith(baseDir + path.sep)) {
+          try {
+            fs.unlinkSync(target);
+          } catch {
+            // ignore individual unlink error
+          }
+        }
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: '清空清洗记录失败' });
     }
   });
 

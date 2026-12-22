@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
@@ -74,6 +75,14 @@ import type {
   ExcelColumnMapping,
   ParsedExcelWorkbook,
 } from '../lib/excelManifest';
+import {
+  diagnoseDurationMismatch,
+  formatDeltaSec,
+  formatDurationClock,
+  parseDurationToSeconds,
+  serializeAnomalyFeedbackToXlsx,
+} from '../lib/timelineAlign';
+import type { AnomalyFeedbackRow } from '../lib/timelineAlign';
 
 interface BatchImportViewProps {
   profile: ServerProfile;
@@ -169,10 +178,24 @@ function decorateResolvedEpisodes(
       entry.episodeCodeMap?.[epNum] ??
       entry.episodeCodeMap?.[idx + 1] ??
       entry.mediaCode;
+    const mappedDuration =
+      entry.episodeDurationMap?.[epNum] ??
+      entry.episodeDurationMap?.[idx + 1] ??
+      entry.iptvDurationSec;
+    const iptvDurationSec = prev?.iptvDurationSec ?? mappedDuration;
+    const netDurationSec = prev?.netDurationSec;
+    const diag =
+      netDurationSec !== undefined
+        ? diagnoseDurationMismatch({ netDurationSec, iptvDurationSec })
+        : null;
 
     return {
       ...ep,
       mediaCode: prev?.mediaCode || mappedCode || undefined,
+      iptvDurationSec,
+      netDurationSec,
+      durationStatus: diag ? diag.status : prev?.durationStatus,
+      durationDeltaSec: diag ? diag.deltaSec : prev?.durationDeltaSec,
       overrideAnimeId: prev?.overrideAnimeId,
       overrideAnimeTitle: prev?.overrideAnimeTitle,
       overrideSourceHint: prev?.overrideSourceHint,
@@ -344,8 +367,10 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     titleCol: 0,
     episodeCol: -1,
     sourceCol: -1,
+    durationCol: -1,
     groupByTitle: true,
   });
+  const [durationDrafts, setDurationDrafts] = useState<Record<string, string>>({});
 
   // Downloaded payloads metadata (stored in IndexedDB so refresh preserves full downloadable/cleanable files)
   const [downloadedPayloadCount, setDownloadedPayloadCount] = useState(0);
@@ -1249,53 +1274,93 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
 
     const format = settings.defaultFormat;
     const meta = getFormatMeta(format);
+    const downloadConcurrency =
+      settings.batchDownloadParallel !== false
+        ? Math.max(1, Math.min(6, Number(settings.batchDownloadConcurrency) || 3))
+        : 1;
     let newlyDownloadedCount = 0;
     let failedCount = 0;
 
-    for (const entrySnapshot of ready) {
-      if (pauseRequestedRef.current) break;
+    type DownloadTask =
+      | { kind: 'url'; entryId: string }
+      | { kind: 'episode'; entryId: string; epIndex: number };
 
+    const tasks: DownloadTask[] = [];
+    const activeEntryIds = new Set<string>();
+
+    for (const entrySnapshot of ready) {
       const entry =
         entriesRef.current.find((e) => e.id === entrySnapshot.id) || entrySnapshot;
-      const selectedCand = entry.candidates.find(
-        (c) => c.animeId === entry.selectedCandidateId
-      );
-      const animeName = selectedCand?.animeTitle || entry.queryTitle;
-
-      // Direct URL mode
       if (entry.mode === 'url') {
-        if (!forceRedownload && entry.urlDownloadStatus === 'done') {
-          continue;
+        if (!forceRedownload && entry.urlDownloadStatus === 'done') continue;
+        tasks.push({ kind: 'url', entryId: entry.id });
+        activeEntryIds.add(entry.id);
+      } else {
+        let hasPending = false;
+        for (let i = 0; i < entry.resolvedEpisodes.length; i++) {
+          const ep = entry.resolvedEpisodes[i];
+          if (!ep) continue;
+          if (!forceRedownload && ep.downloadStatus === 'done') continue;
+          tasks.push({ kind: 'episode', entryId: entry.id, epIndex: i });
+          hasPending = true;
         }
-        updateEntry(entry.id, {
+        if (hasPending) {
+          activeEntryIds.add(entry.id);
+        } else {
+          updateEntry(entry.id, {
+            status: 'done',
+            downloadedCount: entry.resolvedEpisodes.length,
+          });
+        }
+      }
+    }
+
+    for (const entryId of activeEntryIds) {
+      updateEntry(entryId, {
+        status: 'downloading',
+        error: undefined,
+      });
+    }
+
+    const executeDownloadTask = async (task: DownloadTask) => {
+      if (pauseRequestedRef.current) return;
+      const latestEntry = entriesRef.current.find((e) => e.id === task.entryId);
+      if (!latestEntry) return;
+      const selectedCand = latestEntry.candidates.find(
+        (c) => c.animeId === latestEntry.selectedCandidateId
+      );
+      const animeName = selectedCand?.animeTitle || latestEntry.queryTitle;
+
+      if (task.kind === 'url') {
+        updateEntry(latestEntry.id, {
           status: 'downloading',
           urlDownloadStatus: 'downloading',
           error: undefined,
         });
-        const fileName = `${sanitizeFileName(entry.queryTitle.slice(0, 60))}.${meta.extension}`;
+        const fileName = `${sanitizeFileName(latestEntry.queryTitle.slice(0, 60))}.${meta.extension}`;
         const logId = onAddDownloadLog({
-          title: entry.queryTitle,
+          title: latestEntry.queryTitle,
           fileName,
           format,
           status: 'downloading',
         });
         try {
-          const itemCode = entry.fromExcel ? (entry.mediaCode || '').trim() : '';
+          const itemCode = latestEntry.fromExcel ? (latestEntry.mediaCode || '').trim() : '';
           const res = await fetchCommentByUrl(profile, {
             endpoint: 'comment',
-            url: entry.queryTitle,
-            source: entry.explicitSource,
+            url: latestEntry.queryTitle,
+            source: latestEntry.explicitSource,
             format,
             duration: settings.includeDurationParam,
             assConfig: settings.assConfig,
             iptvConfig: settings.iptvConfig,
             iptvMeta: {
               code: itemCode || undefined,
-              title: entry.queryTitle,
+              title: latestEntry.queryTitle,
               episode: '直链剧集',
               stem: fileName.replace(/\.[^/.]+$/, ''),
-              keyword: entry.queryTitle,
-              source: formatProvenanceSource(profile, entry.matchedSource),
+              keyword: latestEntry.queryTitle,
+              source: formatProvenanceSource(profile, latestEntry.matchedSource),
             },
           });
 
@@ -1306,19 +1371,20 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           if (typeof res.content === 'string') {
             const parsed = parseDanmuText(res.rawText || res.content);
             const payload: DanmuInspectionPayload = {
-              title: entry.queryTitle,
+              title: latestEntry.queryTitle,
               subtitle: '直链剧集',
-              sourceLabel: formatProvenanceSource(profile, entry.matchedSource),
-              keyword: entry.queryTitle,
+              sourceLabel: formatProvenanceSource(profile, latestEntry.matchedSource),
+              keyword: latestEntry.queryTitle,
               videoDuration: res.videoDuration,
+              iptvDurationSec: latestEntry.iptvDurationSec,
               rawText: res.rawText || res.content,
               rawFormat: format,
               items: parsed.items,
               iptvMeta: res.iptvMeta || parsed.iptvMeta,
             };
             await saveDownloadedBatchPayload({
-              key: buildDownloadedPayloadKey(entry.id, 'url'),
-              entryId: entry.id,
+              key: buildDownloadedPayloadKey(latestEntry.id, 'url'),
+              entryId: latestEntry.id,
               fileName,
               mimeType: res.mimeType,
               rawContent: res.content,
@@ -1336,7 +1402,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                 : new Blob([res.content]).size,
           });
           newlyDownloadedCount++;
-          updateEntry(entry.id, {
+          updateEntry(latestEntry.id, {
             status: 'done',
             downloadedCount: 1,
             urlDownloadStatus: 'done',
@@ -1346,190 +1412,206 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
           failedCount++;
           const msg = err instanceof Error ? err.message : '直链抓取失败';
           onUpdateDownloadLog(logId, { status: 'error', error: msg });
-          updateEntry(entry.id, {
+          updateEntry(latestEntry.id, {
             status: 'error',
             urlDownloadStatus: 'error',
             error: msg,
           });
         }
-        continue;
+        return;
       }
 
-      // Series episodes mode
-      const hasPending = entry.resolvedEpisodes.some(
-        (ep) => forceRedownload || ep.downloadStatus !== 'done'
+      const i = task.epIndex;
+      const ep = latestEntry.resolvedEpisodes[i];
+      if (!ep) return;
+      if (!forceRedownload && ep.downloadStatus === 'done') return;
+
+      const effectiveEpisodeId = ep.overrideEpisodeId ?? ep.episodeId;
+      const effectiveAnimeId = ep.overrideAnimeId ?? selectedCand?.animeId;
+      const effectiveAnimeTitle = ep.overrideAnimeTitle || animeName;
+      const effectiveEpTitle = ep.overrideEpisodeTitle || ep.episodeTitle;
+      const effectiveSourceHint =
+        ep.overrideSourceHint || selectedCand?.sourceHint || latestEntry.matchedSource;
+      const effectiveCode = (
+        ep.mediaCode ||
+        (latestEntry.fromExcel ? latestEntry.mediaCode : '') ||
+        ''
+      ).trim();
+
+      const fileName = buildExportFileName(
+        settings.filenameTemplate,
+        {
+          anime: animeName,
+          episode: ep.episodeTitle,
+          index: i + 1,
+          videoName: VIDEO_EXT_RE.test(latestEntry.queryTitle)
+            ? latestEntry.queryTitle
+            : undefined,
+        },
+        format
       );
-      if (!hasPending) {
-        updateEntry(entry.id, {
-          status: 'done',
-          downloadedCount: entry.resolvedEpisodes.length,
-        });
-        continue;
-      }
 
-      updateEntry(entry.id, {
+      updateEntry(latestEntry.id, (prev) => ({
+        ...prev,
+        resolvedEpisodes: prev.resolvedEpisodes.map((item, idx) =>
+          idx === i
+            ? { ...item, downloadStatus: 'downloading', downloadError: undefined }
+            : item
+        ),
+      }));
+
+      const logId = onAddDownloadLog({
+        title: `${animeName} · ${ep.episodeTitle}${effectiveCode ? ` [${effectiveCode}]` : ''}`,
+        fileName,
+        format,
         status: 'downloading',
-        error: undefined,
       });
 
-      for (let i = 0; i < entry.resolvedEpisodes.length; i++) {
-        if (pauseRequestedRef.current) break;
-
-        const latestEntry =
-          entriesRef.current.find((e) => e.id === entry.id) || entry;
-        const ep = latestEntry.resolvedEpisodes[i];
-        if (!ep) continue;
-        if (!forceRedownload && ep.downloadStatus === 'done') continue;
-
-        const effectiveEpisodeId = ep.overrideEpisodeId ?? ep.episodeId;
-        const effectiveAnimeId = ep.overrideAnimeId ?? selectedCand?.animeId;
-        const effectiveAnimeTitle = ep.overrideAnimeTitle || animeName;
-        const effectiveEpTitle = ep.overrideEpisodeTitle || ep.episodeTitle;
-        const effectiveSourceHint =
-          ep.overrideSourceHint || selectedCand?.sourceHint || latestEntry.matchedSource;
-        const effectiveCode = (
-          ep.mediaCode ||
-          (latestEntry.fromExcel ? latestEntry.mediaCode : '') ||
-          ''
-        ).trim();
-
-        const fileName = buildExportFileName(
-          settings.filenameTemplate,
-          {
-            anime: animeName,
-            episode: ep.episodeTitle,
-            index: i + 1,
-            videoName: VIDEO_EXT_RE.test(latestEntry.queryTitle)
-              ? latestEntry.queryTitle
-              : undefined,
+      try {
+        const res = await fetchCommentById(profile, effectiveEpisodeId, {
+          format,
+          duration: settings.includeDurationParam,
+          assConfig: settings.assConfig,
+          iptvConfig: settings.iptvConfig,
+          iptvMeta: {
+            code: effectiveCode || undefined,
+            title: effectiveAnimeTitle,
+            episode: effectiveEpTitle,
+            stem: fileName.replace(/\.[^/.]+$/, ''),
+            animeId: effectiveAnimeId,
+            episodeId: effectiveEpisodeId,
+            keyword: latestEntry.queryTitle,
+            source: formatProvenanceSource(profile, effectiveSourceHint),
           },
-          format
-        );
+          title: `${animeName} - ${ep.episodeTitle}`,
+        });
 
-        updateEntry(entry.id, (prev) => ({
+        if (!settings.batchAsZip) {
+          triggerBrowserDownload(res.content, fileName, res.mimeType);
+        }
+
+        let parsedMaxTime: number | undefined;
+        if (typeof res.content === 'string') {
+          const parsed = parseDanmuText(res.rawText || res.content);
+          if (parsed.items.length > 0) {
+            const maxT = parsed.items.reduce(
+              (acc, it) => (it.time > acc ? it.time : acc),
+              0
+            );
+            if (maxT > 0) parsedMaxTime = Math.round(maxT);
+          }
+          const iptvMetaWithCode = res.iptvMeta
+            ? { ...res.iptvMeta, code: effectiveCode || res.iptvMeta.code || '' }
+            : parsed.iptvMeta
+              ? { ...parsed.iptvMeta, code: effectiveCode || parsed.iptvMeta.code || '' }
+              : effectiveCode
+                ? {
+                    format: 'iptv-danmu-raw/v1',
+                    code: effectiveCode,
+                    title: effectiveAnimeTitle,
+                    episode: effectiveEpTitle,
+                  }
+                : undefined;
+
+          const payload: DanmuInspectionPayload = {
+            title: animeName,
+            subtitle: ep.episodeTitle,
+            sourceLabel: formatProvenanceSource(profile, effectiveSourceHint),
+            animeId: effectiveAnimeId,
+            commentId: effectiveEpisodeId,
+            keyword: latestEntry.queryTitle,
+            videoDuration: res.videoDuration,
+            iptvDurationSec: ep.iptvDurationSec,
+            rawText: res.rawText || res.content,
+            rawFormat: format,
+            items: parsed.items,
+            iptvMeta: iptvMetaWithCode,
+          };
+
+          await saveDownloadedBatchPayload({
+            key: buildDownloadedPayloadKey(latestEntry.id, i),
+            entryId: latestEntry.id,
+            fileName,
+            mimeType: res.mimeType,
+            rawContent: res.content,
+            payload,
+            downloadedAt: Date.now(),
+          });
+        }
+
+        const netDurationSec =
+          typeof res.videoDuration === 'number' && res.videoDuration > 0
+            ? Math.round(res.videoDuration)
+            : parsedMaxTime;
+
+        onUpdateDownloadLog(logId, {
+          status: 'done',
+          count: res.count,
+          sizeBytes:
+            res.content instanceof Blob
+              ? res.content.size
+              : new Blob([res.content]).size,
+        });
+        newlyDownloadedCount++;
+
+        updateEntry(latestEntry.id, (prev) => {
+          const nextEps = prev.resolvedEpisodes.map((item, idx) => {
+            if (idx !== i) return item;
+            const baselineIptv = item.iptvDurationSec ?? ep.iptvDurationSec;
+            const diag = diagnoseDurationMismatch({
+              netDurationSec,
+              iptvDurationSec: baselineIptv,
+            });
+            return {
+              ...item,
+              downloadStatus: 'done' as const,
+              downloadCount: res.count,
+              downloadFileName: fileName,
+              downloadError: undefined,
+              netDurationSec,
+              durationStatus: diag.status,
+              durationDeltaSec: diag.deltaSec,
+            };
+          });
+          return {
+            ...prev,
+            resolvedEpisodes: nextEps,
+            downloadedCount: nextEps.filter((e) => e.downloadStatus === 'done').length,
+          };
+        });
+      } catch (err) {
+        failedCount++;
+        const msg = err instanceof Error ? err.message : '下载失败';
+        onUpdateDownloadLog(logId, { status: 'error', error: msg });
+        updateEntry(latestEntry.id, (prev) => ({
           ...prev,
           resolvedEpisodes: prev.resolvedEpisodes.map((item, idx) =>
             idx === i
-              ? { ...item, downloadStatus: 'downloading', downloadError: undefined }
+              ? { ...item, downloadStatus: 'error', downloadError: msg }
               : item
           ),
         }));
-
-        const logId = onAddDownloadLog({
-          title: `${animeName} · ${ep.episodeTitle}${effectiveCode ? ` [${effectiveCode}]` : ''}`,
-          fileName,
-          format,
-          status: 'downloading',
-        });
-
-        try {
-          const res = await fetchCommentById(profile, effectiveEpisodeId, {
-            format,
-            duration: settings.includeDurationParam,
-            assConfig: settings.assConfig,
-            iptvConfig: settings.iptvConfig,
-            iptvMeta: {
-              code: effectiveCode || undefined,
-              title: effectiveAnimeTitle,
-              episode: effectiveEpTitle,
-              stem: fileName.replace(/\.[^/.]+$/, ''),
-              animeId: effectiveAnimeId,
-              episodeId: effectiveEpisodeId,
-              keyword: latestEntry.queryTitle,
-              source: formatProvenanceSource(profile, effectiveSourceHint),
-            },
-            title: `${animeName} - ${ep.episodeTitle}`,
-          });
-
-          if (!settings.batchAsZip) {
-            triggerBrowserDownload(res.content, fileName, res.mimeType);
-          }
-
-          if (typeof res.content === 'string') {
-            const parsed = parseDanmuText(res.rawText || res.content);
-            const iptvMetaWithCode = res.iptvMeta
-              ? { ...res.iptvMeta, code: effectiveCode || res.iptvMeta.code || '' }
-              : parsed.iptvMeta
-                ? { ...parsed.iptvMeta, code: effectiveCode || parsed.iptvMeta.code || '' }
-                : effectiveCode
-                  ? {
-                      format: 'iptv-danmu-raw/v1',
-                      code: effectiveCode,
-                      title: effectiveAnimeTitle,
-                      episode: effectiveEpTitle,
-                    }
-                  : undefined;
-
-            const payload: DanmuInspectionPayload = {
-              title: animeName,
-              subtitle: ep.episodeTitle,
-              sourceLabel: formatProvenanceSource(profile, effectiveSourceHint),
-              animeId: effectiveAnimeId,
-              commentId: effectiveEpisodeId,
-              keyword: latestEntry.queryTitle,
-              videoDuration: res.videoDuration,
-              rawText: res.rawText || res.content,
-              rawFormat: format,
-              items: parsed.items,
-              iptvMeta: iptvMetaWithCode,
-            };
-
-            await saveDownloadedBatchPayload({
-              key: buildDownloadedPayloadKey(entry.id, i),
-              entryId: entry.id,
-              fileName,
-              mimeType: res.mimeType,
-              rawContent: res.content,
-              payload,
-              downloadedAt: Date.now(),
-            });
-          }
-
-          onUpdateDownloadLog(logId, {
-            status: 'done',
-            count: res.count,
-            sizeBytes:
-              res.content instanceof Blob
-                ? res.content.size
-                : new Blob([res.content]).size,
-          });
-          newlyDownloadedCount++;
-
-          updateEntry(entry.id, (prev) => {
-            const nextEps = prev.resolvedEpisodes.map((item, idx) =>
-              idx === i
-                ? {
-                    ...item,
-                    downloadStatus: 'done' as const,
-                    downloadCount: res.count,
-                    downloadFileName: fileName,
-                    downloadError: undefined,
-                  }
-                : item
-            );
-            return {
-              ...prev,
-              resolvedEpisodes: nextEps,
-              downloadedCount: nextEps.filter((e) => e.downloadStatus === 'done').length,
-            };
-          });
-        } catch (err) {
-          failedCount++;
-          const msg = err instanceof Error ? err.message : '下载失败';
-          onUpdateDownloadLog(logId, { status: 'error', error: msg });
-          updateEntry(entry.id, (prev) => ({
-            ...prev,
-            resolvedEpisodes: prev.resolvedEpisodes.map((item, idx) =>
-              idx === i
-                ? { ...item, downloadStatus: 'error', downloadError: msg }
-                : item
-            ),
-          }));
-        }
       }
+    };
 
-      // Finalize entry status based on episode checkpoints
-      updateEntry(entry.id, (prev) => {
+    if (tasks.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(downloadConcurrency, tasks.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!pauseRequestedRef.current) {
+            const idx = cursor++;
+            if (idx >= tasks.length) break;
+            await executeDownloadTask(tasks[idx]);
+          }
+        })
+      );
+    }
+
+    // Finalize all touched series entry statuses based on per-episode checkpoints
+    for (const entryId of activeEntryIds) {
+      updateEntry(entryId, (prev) => {
+        if (prev.mode === 'url') return prev;
         const doneCount = prev.resolvedEpisodes.filter((e) => e.downloadStatus === 'done').length;
         const allDone =
           prev.resolvedEpisodes.length > 0 && doneCount >= prev.resolvedEpisodes.length;
@@ -1614,16 +1696,32 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
       const selectedIds = new Set(entries.filter((e) => e.selected).map((e) => e.id));
       const orderedRecords: DownloadedBatchPayloadRecord[] = [];
 
-      // Preserve manifest order + episode order
+      // Preserve manifest order + episode order, syncing any inline-edited iptvDurationSec
       for (const entry of entries) {
         if (onlySelected && selectedIds.size > 0 && !selectedIds.has(entry.id)) continue;
         if (entry.mode === 'url') {
           const rec = allPayloads[buildDownloadedPayloadKey(entry.id, 'url')];
-          if (rec) orderedRecords.push(rec);
+          if (rec) {
+            orderedRecords.push({
+              ...rec,
+              payload: {
+                ...rec.payload,
+                iptvDurationSec: entry.iptvDurationSec ?? rec.payload.iptvDurationSec,
+              },
+            });
+          }
         } else {
-          entry.resolvedEpisodes.forEach((_, idx) => {
+          entry.resolvedEpisodes.forEach((ep, idx) => {
             const rec = allPayloads[buildDownloadedPayloadKey(entry.id, idx)];
-            if (rec) orderedRecords.push(rec);
+            if (rec) {
+              orderedRecords.push({
+                ...rec,
+                payload: {
+                  ...rec.payload,
+                  iptvDurationSec: ep.iptvDurationSec ?? rec.payload.iptvDurationSec,
+                },
+              });
+            }
           });
         }
       }
@@ -1672,10 +1770,163 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     onNotify(`已打包导出 ${records.length} 个已下载弹幕文件（${zipName}）`, 'success');
   };
 
+  const commitEpisodeIptvDuration = (entryId: string, epIdx: number, raw: string) => {
+    const epKey = `${entryId}::${epIdx}`;
+    setDurationDrafts((prev) => {
+      if (!(epKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[epKey];
+      return next;
+    });
+
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      updateEntry(entryId, (prev) => ({
+        ...prev,
+        resolvedEpisodes: prev.resolvedEpisodes.map((row, idx) => {
+          if (idx !== epIdx) return row;
+          const diag = diagnoseDurationMismatch({
+            netDurationSec: row.netDurationSec,
+            iptvDurationSec: undefined,
+          });
+          return {
+            ...row,
+            iptvDurationSec: undefined,
+            durationStatus: diag.status,
+            durationDeltaSec: diag.deltaSec,
+          };
+        }),
+      }));
+      return;
+    }
+
+    const parsedSec = parseDurationToSeconds(trimmed);
+    if (parsedSec === null) {
+      onNotify('片长格式无法识别，请输入如 45:20、1:02:10、45分20秒 或纯秒数', 'error');
+      return;
+    }
+
+    updateEntry(entryId, (prev) => ({
+      ...prev,
+      resolvedEpisodes: prev.resolvedEpisodes.map((row, idx) => {
+        if (idx !== epIdx) return row;
+        const diag = diagnoseDurationMismatch({
+          netDurationSec: row.netDurationSec,
+          iptvDurationSec: parsedSec,
+        });
+        return {
+          ...row,
+          iptvDurationSec: parsedSec,
+          durationStatus: diag.status,
+          durationDeltaSec: diag.deltaSec,
+        };
+      }),
+    }));
+  };
+
+  const anomalyRows = useMemo<AnomalyFeedbackRow[]>(() => {
+    const rows: AnomalyFeedbackRow[] = [];
+    for (const entry of entries) {
+      const selectedCand = entry.candidates.find(
+        (c) => c.animeId === entry.selectedCandidateId
+      );
+      const sourceText =
+        selectedCand?.sourceHint || entry.matchedSource || entry.explicitSource || '—';
+
+      if (entry.status === 'error' && entry.resolvedEpisodes.length === 0) {
+        rows.push({
+          mediaCode: entry.mediaCode || '',
+          title: entry.queryTitle,
+          episode: entry.episodeFilter || '全部',
+          iptvDurationSec: entry.iptvDurationSec,
+          statusLabel: '匹配失败',
+          currentSource: sourceText,
+          description: entry.error || '未能检索到匹配的网播剧目',
+          suggestion: '核对片名/别名，或指定来源平台后重试检索',
+        });
+        continue;
+      }
+
+      if (
+        typeof entry.expectedEpisodeCount === 'number' &&
+        entry.expectedEpisodeCount > 0 &&
+        entry.resolvedEpisodes.length > 0 &&
+        entry.resolvedEpisodes.length !== entry.expectedEpisodeCount
+      ) {
+        rows.push({
+          mediaCode: entry.mediaCode || '',
+          title: entry.queryTitle,
+          episode: `清单 ${entry.expectedEpisodeCount} 集 / 匹配 ${entry.resolvedEpisodes.length} 集`,
+          iptvDurationSec: entry.iptvDurationSec,
+          statusLabel: '集数不符',
+          currentSource: sourceText,
+          description: `清单要求 ${entry.expectedEpisodeCount} 集，当前来源仅匹配到 ${entry.resolvedEpisodes.length} 集`,
+          suggestion: '核对 IPTV 清单集数或切换其他平台版本补齐分集',
+        });
+      }
+
+      for (const ep of entry.resolvedEpisodes) {
+        const epCode = ep.mediaCode || entry.mediaCode || '';
+        const epSource = ep.overrideSourceHint || sourceText;
+        if (ep.downloadStatus === 'error') {
+          rows.push({
+            mediaCode: epCode,
+            title: entry.queryTitle,
+            episode: ep.episodeTitle,
+            iptvDurationSec: ep.iptvDurationSec,
+            netDurationSec: ep.netDurationSec,
+            deltaSec: ep.durationDeltaSec,
+            statusLabel: '下载失败',
+            currentSource: epSource,
+            description: ep.downloadError || '单集弹幕下载失败',
+            suggestion: '在分集列表中切换该集弹幕源后重试下载',
+          });
+        } else if (
+          ep.durationStatus === 'diff' ||
+          ep.durationStatus === 'version_mismatch'
+        ) {
+          const isSevere = ep.durationStatus === 'version_mismatch';
+          rows.push({
+            mediaCode: epCode,
+            title: entry.queryTitle,
+            episode: ep.episodeTitle,
+            iptvDurationSec: ep.iptvDurationSec,
+            netDurationSec: ep.netDurationSec,
+            deltaSec: ep.durationDeltaSec,
+            statusLabel: isSevere ? '版本不符' : '需校时',
+            currentSource: epSource,
+            description: `IPTV 基准片长 ${formatDurationClock(ep.iptvDurationSec)} 与网播片长 ${formatDurationClock(ep.netDurationSec)} 相差 ${formatDeltaSec(ep.durationDeltaSec)}`,
+            suggestion: isSevere
+              ? '时长差超过 5 分钟，疑似不同剪辑版/特别版/剧集错配，请退回媒资核对或更换来源'
+              : '建议在洗前「时间轴对齐」中配置片头偏移或删减区间后再清洗',
+          });
+        }
+      }
+    }
+    return rows;
+  }, [entries]);
+
+  const handleExportAnomalyXlsx = () => {
+    if (anomalyRows.length === 0) {
+      onNotify('当前清单没有检测到异常剧目', 'info');
+      return;
+    }
+    const blob = serializeAnomalyFeedbackToXlsx(anomalyRows);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const fileName = `异常剧目反馈表_${dateStamp}.xlsx`;
+    triggerBrowserDownload(
+      blob,
+      fileName,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    onNotify(`已导出 ${anomalyRows.length} 条异常反馈记录（${fileName}）`, 'success');
+  };
+
   const handleClearManifest = async () => {
     setEntries([]);
     setSourceFileName(undefined);
     setExpandedEntryIds({});
+    setDurationDrafts({});
     setDownloadedPayloadCount(0);
     await clearPersistedBatchManifest();
     onNotify('已清空批量清单及本地断点缓存', 'info');
@@ -1930,6 +2181,46 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                 />
               </label>
             )}
+            <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 space-y-2">
+              <label className="flex items-center justify-between cursor-pointer">
+                <span>开启多集并发下载</span>
+                <input
+                  type="checkbox"
+                  disabled={running !== 'idle'}
+                  checked={settings.batchDownloadParallel !== false}
+                  onChange={(e) =>
+                    onUpdateSettings({ batchDownloadParallel: e.target.checked })
+                  }
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+              </label>
+              {settings.batchDownloadParallel !== false && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    同时下载集数
+                  </span>
+                  <select
+                    disabled={running !== 'idle'}
+                    value={Math.max(2, Math.min(6, settings.batchDownloadConcurrency || 3))}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        batchDownloadConcurrency: Math.max(
+                          2,
+                          Math.min(6, Number(e.target.value) || 3)
+                        ),
+                      })
+                    }
+                    className="h-6 px-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                  >
+                    <option value={2}>2 集并发</option>
+                    <option value={3}>3 集并发（推荐）</option>
+                    <option value={4}>4 集并发</option>
+                    <option value={5}>5 集并发</option>
+                    <option value={6}>6 集并发</option>
+                  </select>
+                </div>
+              )}
+            </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 leading-relaxed">
               清单、匹配结果、单集改源及已下载弹幕均自动保存在本地浏览器断点中，刷新或关闭页面后可随时继续。
             </p>
@@ -2054,6 +2345,18 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                       </>
                     )}
                   </button>
+
+                  {anomalyRows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExportAnomalyXlsx}
+                      title="导出集数不符、匹配/下载失败及片长差异的异常剧目反馈表"
+                      className="h-8 px-3 text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-950/70 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      导出异常表 ({anomalyRows.length})
+                    </button>
+                  )}
 
                   {downloadedPayloadCount > 0 && (
                     <>
@@ -2527,7 +2830,8 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                                       <tr>
                                         <th className="w-12 px-3 py-2 font-mono">#</th>
                                         <th className="py-2 pr-2">分集名称</th>
-                                        <th className="w-44 py-2 pr-2">IPTV code</th>
+                                        <th className="w-40 py-2 pr-2">IPTV code</th>
+                                        <th className="w-56 py-2 pr-2">IPTV片长 / 时长比对</th>
                                         <th className="py-2 pr-2">单集弹幕源（可独立修改）</th>
                                         <th className="w-28 px-3 py-2 text-right">下载状态</th>
                                       </tr>
@@ -2541,6 +2845,12 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                                               (c) => c.animeId === ep.overrideAnimeId
                                             )
                                           : undefined;
+                                        const draftValue =
+                                          epKey in durationDrafts
+                                            ? durationDrafts[epKey]
+                                            : ep.iptvDurationSec !== undefined
+                                              ? formatDurationClock(ep.iptvDurationSec)
+                                              : '';
 
                                         return (
                                           <tr
@@ -2551,7 +2861,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                                               {epIdx + 1}
                                             </td>
                                             <td className="py-2 pr-2 text-slate-800 dark:text-slate-200 font-medium">
-                                              <div className="truncate max-w-[200px]" title={ep.episodeTitle}>
+                                              <div className="truncate max-w-[180px]" title={ep.episodeTitle}>
                                                 {ep.episodeTitle}
                                               </div>
                                             </td>
@@ -2573,8 +2883,68 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                                                   }));
                                                 }}
                                                 placeholder="可选填入 code"
-                                                className="w-40 h-6 px-2 font-mono text-[11px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                                                className="w-36 h-6 px-2 font-mono text-[11px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 disabled:opacity-60"
                                               />
+                                            </td>
+                                            <td className="py-2 pr-2">
+                                              <div className="flex items-center gap-1.5 flex-wrap">
+                                                <input
+                                                  type="text"
+                                                  disabled={running !== 'idle'}
+                                                  value={draftValue}
+                                                  onChange={(e) =>
+                                                    setDurationDrafts((prev) => ({
+                                                      ...prev,
+                                                      [epKey]: e.target.value,
+                                                    }))
+                                                  }
+                                                  onBlur={(e) =>
+                                                    commitEpisodeIptvDuration(
+                                                      item.id,
+                                                      epIdx,
+                                                      e.target.value
+                                                    )
+                                                  }
+                                                  onKeyDown={(e) => {
+                                                    if (e.key === 'Enter') {
+                                                      e.currentTarget.blur();
+                                                    }
+                                                  }}
+                                                  placeholder="45:20"
+                                                  title={
+                                                    ep.netDurationSec !== undefined
+                                                      ? `网播片长 ${formatDurationClock(ep.netDurationSec)}（支持输入 MM:SS、HH:MM:SS 或秒数）`
+                                                      : '输入 IPTV 基准片长（如 45:20 或 2720）'
+                                                  }
+                                                  className="w-20 h-6 px-1.5 font-mono text-[11px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                                                />
+                                                {ep.durationStatus === 'ok' ? (
+                                                  <span
+                                                    title={`网播 ${formatDurationClock(ep.netDurationSec)} vs IPTV ${formatDurationClock(ep.iptvDurationSec)}`}
+                                                    className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap"
+                                                  >
+                                                    一致
+                                                  </span>
+                                                ) : ep.durationStatus === 'diff' ? (
+                                                  <span
+                                                    title={`网播 ${formatDurationClock(ep.netDurationSec)} vs IPTV ${formatDurationClock(ep.iptvDurationSec)}`}
+                                                    className="px-1.5 py-0.5 rounded text-[10px] font-medium font-mono bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 whitespace-nowrap"
+                                                  >
+                                                    需校时 {formatDeltaSec(ep.durationDeltaSec)}
+                                                  </span>
+                                                ) : ep.durationStatus === 'version_mismatch' ? (
+                                                  <span
+                                                    title={`网播 ${formatDurationClock(ep.netDurationSec)} vs IPTV ${formatDurationClock(ep.iptvDurationSec)}（相差超 5 分钟）`}
+                                                    className="px-1.5 py-0.5 rounded text-[10px] font-medium font-mono bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 whitespace-nowrap"
+                                                  >
+                                                    版本不符 {formatDeltaSec(ep.durationDeltaSec)}
+                                                  </span>
+                                                ) : ep.netDurationSec !== undefined ? (
+                                                  <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
+                                                    网播 {formatDurationClock(ep.netDurationSec)}
+                                                  </span>
+                                                ) : null}
+                                              </div>
                                             </td>
                                             <td className="py-2 pr-2">
                                               <div className="flex flex-wrap items-center gap-1.5">
@@ -2738,7 +3108,7 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
               )}
 
               {/* Column Mapping Controls */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 <label className="space-y-1">
                   <span className="text-slate-600 dark:text-slate-300 font-medium block">
                     IPTV code 栏
@@ -2823,6 +3193,29 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                     ))}
                   </select>
                 </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium block">
+                    IPTV 片长栏（可选）
+                  </span>
+                  <select
+                    value={excelMapping.durationCol}
+                    onChange={(e) =>
+                      setExcelMapping((m) => ({
+                        ...m,
+                        durationCol: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full h-8 px-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  >
+                    <option value={-1}>（不包含片长列）</option>
+                    {activeSheet.headers.map((h, i) => (
+                      <option key={i} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
 
               <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -2853,31 +3246,45 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
                         <th className="px-3 py-2">片名</th>
                         <th className="px-3 py-2 font-mono">集数</th>
                         <th className="px-3 py-2">指定平台</th>
+                        <th className="px-3 py-2 font-mono">IPTV 片长</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                      {activeSheet.rows.slice(0, 6).map((row, rIdx) => (
-                        <tr key={rIdx}>
-                          <td className="px-3 py-2 font-mono tabular-nums text-blue-600 dark:text-blue-400">
-                            {excelMapping.codeCol >= 0
-                              ? row[excelMapping.codeCol] || '—'
-                              : '—'}
-                          </td>
-                          <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">
-                            {row[excelMapping.titleCol] || '—'}
-                          </td>
-                          <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                            {excelMapping.episodeCol >= 0
-                              ? row[excelMapping.episodeCol] || '全部'
-                              : '全部'}
-                          </td>
-                          <td className="px-3 py-2 text-slate-600 dark:text-slate-300">
-                            {excelMapping.sourceCol >= 0
-                              ? row[excelMapping.sourceCol] || '自动优先级'
-                              : '自动优先级'}
-                          </td>
-                        </tr>
-                      ))}
+                      {activeSheet.rows.slice(0, 6).map((row, rIdx) => {
+                        const rawDur =
+                          excelMapping.durationCol >= 0
+                            ? row[excelMapping.durationCol]
+                            : undefined;
+                        const parsedDur =
+                          rawDur !== undefined ? parseDurationToSeconds(rawDur) : null;
+                        return (
+                          <tr key={rIdx}>
+                            <td className="px-3 py-2 font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                              {excelMapping.codeCol >= 0
+                                ? row[excelMapping.codeCol] || '—'
+                                : '—'}
+                            </td>
+                            <td className="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">
+                              {row[excelMapping.titleCol] || '—'}
+                            </td>
+                            <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                              {excelMapping.episodeCol >= 0
+                                ? row[excelMapping.episodeCol] || '全部'
+                                : '全部'}
+                            </td>
+                            <td className="px-3 py-2 text-slate-600 dark:text-slate-300">
+                              {excelMapping.sourceCol >= 0
+                                ? row[excelMapping.sourceCol] || '自动优先级'
+                                : '自动优先级'}
+                            </td>
+                            <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                              {parsedDur !== null
+                                ? formatDurationClock(parsedDur)
+                                : rawDur || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

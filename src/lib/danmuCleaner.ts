@@ -181,9 +181,47 @@ function isSafeTypoPair(wrong: string, right: string): boolean {
   return true;
 }
 
+const GENERIC_SAFE_REACTION_TERM_RE =
+  /^(?:好看|好听|可爱|哈哈|哈哈哈|笑死|笑死了|心疼|加油|厉害|帅气|漂亮|感动|好帅|好美|太帅|太美|太可爱|太好了|来了|开始|结束|真的|居然|有点|怎么|为什么|不是|可以|不错|喜欢|期待|震撼|泪目|破防|无语|离谱|逆天|绝了|神仙|主角|女主|男主|反派|老师|师父|大人|公子|小姐|姑娘|少爷|夫人|剧情|演技|画风|配音|音乐|bgm|特效|台词|镜头|片段|名场面|高能|泪崩|好甜|好虐|好惨|好强|太强|好燃|太燃|好笑|好酷|经典|童年|回忆|情怀|致敬|辛苦|感谢|支持|祝福|平安|快乐|开心|幸福)$/i;
+
+/**
+ * Extracts the top recurring raw danmaku phrases of THIS specific episode (sorted by weighted count).
+ * Fed into existing Stage 1.5 / Stage 2 LLM calls (zero extra API requests) so the model can
+ * self-diagnose show-specific sponsor/activity/off-topic spam AND character alias groups on ANY new show.
+ */
+function extractTopRecurringPhrases(
+  entries: Array<{ text: string; weight?: number }>,
+  limit = 25
+): string[] {
+  const buckets = new Map<string, { display: string; count: number }>();
+  for (const entry of entries) {
+    const clean = stripLikeCountAndNoise(entry.text).replace(/\s+/g, ' ').trim();
+    const charLen = Array.from(clean).length;
+    if (charLen < 3 || charLen > 32) continue;
+    const norm = clean
+      .toLowerCase()
+      .replace(/[\s，,。\.！!？?、；;：:…—\-~～·"'“”‘’()（）【】\[\]]+/g, '');
+    if (Array.from(norm).length < 2) continue;
+    const weight = Math.max(1, Number(entry.weight) || 1);
+    const prev = buckets.get(norm);
+    if (prev) {
+      prev.count += weight;
+      if (clean.length < prev.display.length) prev.display = clean;
+    } else {
+      buckets.set(norm, { display: clean, count: weight });
+    }
+  }
+  return Array.from(buckets.values())
+    .filter((b) => b.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, limit)
+    .map((b) => `${b.display} (×${b.count})`);
+}
+
 /**
  * Normalizes and safety-sanitizes an LLM-generated or user-edited per-episode cleaning playbook.
- * Guarantees hard broadcast red lines can NEVER sneak into plotSafeExemptions.
+ * Guarantees hard broadcast red lines can NEVER sneak into plotSafeExemptions,
+ * and generic everyday reaction words can NEVER sneak into episodeNoiseTerms.
  */
 export function normalizeEpisodePlaybook(raw: unknown): EpisodePromptPlaybook | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -232,11 +270,59 @@ export function normalizeEpisodePlaybook(raw: unknown): EpisodePromptPlaybook | 
     )
   ).slice(0, 12);
 
+  const rawNoiseTerms = Array.isArray(obj.episodeNoiseTerms ?? obj.episode_noise_terms)
+    ? ((obj.episodeNoiseTerms ?? obj.episode_noise_terms) as unknown[])
+    : [];
+  const episodeNoiseTerms = Array.from(
+    new Set(
+      rawNoiseTerms
+        .map((e) => String(e || '').trim())
+        .filter((e) => {
+          const cLen = Array.from(e).length;
+          return (
+            cLen >= 2 &&
+            cLen <= 16 &&
+            !GENERIC_SAFE_REACTION_TERM_RE.test(e) &&
+            !plotSafeExemptions.includes(e)
+          );
+        })
+    )
+  ).slice(0, 12);
+
+  const rawAliasGroups = Array.isArray(obj.aliasGroups ?? obj.alias_groups)
+    ? ((obj.aliasGroups ?? obj.alias_groups) as unknown[])
+    : [];
+  const aliasGroups: string[][] = [];
+  const seenGroupKeys = new Set<string>();
+  for (const grp of rawAliasGroups) {
+    if (!Array.isArray(grp)) continue;
+    const members = Array.from(
+      new Set(
+        grp
+          .map((m) => String(m || '').trim())
+          .filter((m) => {
+            const cLen = Array.from(m).length;
+            return cLen >= 2 && cLen <= 14 && !ENTITY_STOPWORDS.has(m);
+          })
+      )
+    ).slice(0, 6);
+    if (members.length >= 2) {
+      const key = [...members].sort().join('|').toLowerCase();
+      if (!seenGroupKeys.has(key)) {
+        seenGroupKeys.add(key);
+        aliasGroups.push(members);
+        if (aliasGroups.length >= 12) break;
+      }
+    }
+  }
+
   if (
     !toneGuidance &&
     typoPairs.length === 0 &&
     plotSafeExemptions.length === 0 &&
-    !memeAndCrossoverNotes
+    !memeAndCrossoverNotes &&
+    episodeNoiseTerms.length === 0 &&
+    aliasGroups.length === 0
   ) {
     return undefined;
   }
@@ -246,6 +332,8 @@ export function normalizeEpisodePlaybook(raw: unknown): EpisodePromptPlaybook | 
     typoPairs,
     plotSafeExemptions,
     memeAndCrossoverNotes,
+    ...(episodeNoiseTerms.length > 0 ? { episodeNoiseTerms } : {}),
+    ...(aliasGroups.length > 0 ? { aliasGroups } : {}),
   };
 }
 
@@ -289,6 +377,21 @@ export function formatPlaybookForCreation(playbook?: EpisodePromptPlaybook): str
         .join('、')}`
     );
   }
+  if (playbook.aliasGroups && playbook.aliasGroups.length > 0) {
+    parts.push(
+      `角色/译名等价称呼（请保持指代统一不张冠李戴）：${playbook.aliasGroups
+        .slice(0, 8)
+        .map((g) => g.join('='))
+        .join('；')}`
+    );
+  }
+  if (playbook.episodeNoiseTerms && playbook.episodeNoiseTerms.length > 0) {
+    parts.push(
+      `本集检出的非剧情杂讯/赞助/活动/无关刷屏词（遇到直接返回 comments:[]）：${playbook.episodeNoiseTerms
+        .slice(0, 10)
+        .join('、')}`
+    );
+  }
   return parts.length > 0 ? `\n本集定向清洗策略简报：${parts.join(' | ')}` : '';
 }
 
@@ -311,6 +414,21 @@ export function formatPlaybookForAudit(playbook?: EpisodePromptPlaybook): string
       `本片已知常见错别字参考：${playbook.typoPairs
         .slice(0, 8)
         .map((p) => `${p.wrong}→${p.right}`)
+        .join('、')}`
+    );
+  }
+  if (playbook.aliasGroups && playbook.aliasGroups.length > 0) {
+    lines.push(
+      `本片角色/译名等价别名组（同一组指代同一角色/概念，勿误判串台或强行回退规范译名）：${playbook.aliasGroups
+        .slice(0, 8)
+        .map((g) => g.join('='))
+        .join('；')}`
+    );
+  }
+  if (playbook.episodeNoiseTerms && playbook.episodeNoiseTerms.length > 0) {
+    lines.push(
+      `本集自动识别的非剧情杂讯/赞助/活动/无关刷屏词（成片若漏网请直接 remove）：${playbook.episodeNoiseTerms
+        .slice(0, 10)
         .join('、')}`
     );
   }
@@ -369,11 +487,12 @@ export async function draftEpisodeDossierWithAi(params: {
     cleanedTexts.map((x) => x.text),
     24
   );
+  const topRecurringPhrases = extractTopRecurringPhrases(cleanedTexts, 25);
 
   const knownPool = mergeGenreTagPool(existingGenrePool || []);
   const knownPoolSet = new Set(knownPool);
 
-  const systemPrompt = `你是资深影视动漫资料编辑与弹幕清洗策略架构师。请结合作品联网档案（全剧简介、国家/地区、题材、演职员表）与本集按时间轴抽样的真实观众弹幕，一次性整理「当集核实档案」与「本集定向清洗策略简报」，供后续清洗与终审阶段精准匹配本片特点。
+  const systemPrompt = `你是资深影视动漫资料编辑与弹幕清洗策略架构师。请结合作品联网档案（全剧简介、国家/地区、题材、演职员表）与本集按时间轴抽样的真实观众弹幕、全集最高频重复原句（top_recurring_phrases），一次性整理「当集核实档案」与「本集定向清洗策略简报」，供后续清洗与终审阶段自适应匹配本片特点。
 要求：
 1. setting_notes（20~65字）：明确作品真实年代、国家/地区、题材风格与核心设定边界（例如西式奇幻剧注明“非中式古装”，存在前作/续作/同世界观联动时一并注明）。
 2. episode_title（6~24字）：提炼本集简洁准确的单集标题或主题（如原集名已有看点可精炼保留）。
@@ -381,13 +500,15 @@ export async function draftEpisodeDossierWithAi(params: {
 4. keywords（10~28个字符串）：**完整列出本作品核心主角、重要配角、同世界观联动角色及其公认简称/昵称/英文名**，以及主要演员/声优名、核心组织/门派/地名/专属术语；**严禁收录普通名词及高频动作/状态热词**（如“乐队”“舞台”“剧情”“画风”“镜头”“粉丝”“发力”“破防”“炸场”“启动”“名场面”“修罗场”等一律不要放进 keywords）。
 5. precise_genres（2~5个精准中文类型词）：优先从已知类型词池 [${knownPool.slice(0, 48).join('、')}] 中挑选最贴切的细分类型词；**若作品具备更精准、词池尚未收录的细分类型，请直接输出新类型词**，系统会自动加入词池。
 6. recommended_genre：从 ["anime", "costume", "modern"] 中选 1 个作为时间窗口节奏档位（动画/番剧→anime，古装/仙侠/玄幻/武侠/宫廷/历史→costume，现代/都市/家庭/悬疑/科幻/年代/综艺→modern）。
-7. prompt_playbook（定向清洗策略简报，直接服务下游改写与终审）：
+7. prompt_playbook（本集自适应诊断策略简报，直接服务下游改写、机审与终审）：
    - tone_guidance（25~70字）：针对本片题材与观众生态的弹幕口吻与雷区提示（例如悬疑剧防剧透、历史/年代剧保持贴合语感、动漫/喜剧短脆玩梗）。
-   - typo_pairs（0~8项 [{"wrong":"...","right":"..."}]）：**仅限严格等长的专有名词同音/形近错字对**（如“宇浩→雨浩”“东儿→冬儿”“唐娅→唐雅”）或明确英文拼写错误；**严禁放入角色外号/粉丝昵称/热梗简称（如“二硕”“甜甜圈女士”“客服小祥”）及动宾短语（如“无视某人”）**，且严禁填会误伤日常词的片段，没有就返回 []。
+   - typo_pairs（0~8项 [{"wrong":"...","right":"..."}]）：**仅限严格等长的专有名词同音/形近错字对**（如“宇浩→雨浩”“东儿→冬儿”“菲伦→费伦”）或明确英文拼写错误；**严禁放入角色外号/粉丝昵称及动宾短语**，且严禁填会误伤日常词的片段，没有就返回 []。
    - plot_safe_exemptions（0~8个短词）：本片剧情本身会正常出现、不可被通用规则误杀的边界词（例如军旅/航海片里的“海军/老兵”、年代/穿越片里的具体年份、警匪片里的“反诈/炸药”、电竞体育片里的“战队/夺冠”等；严禁放入脏话或违禁词，无则返回 []）。
    - meme_and_crossover_notes（0~80字）：本片高频谐音梗/黑话（提醒下游不要按字面硬翻）或同世界观前作/联动角色提醒，无则空字符串。
+   - episode_noise_terms（0~10个短词）：**结合 top_recurring_phrases 与样本主动诊断本集特有的场外非剧情杂讯词**——例如本片赞助商/品牌广告词、视频平台本集专属互动活动/冲热度口号、本集高频出现的无关作品推番安利片名、饭圈超话/拉踩口号等（每词 2~16 字，仅针对本集生效；**严禁放入本剧角色名、正常剧情词或通用好评词**，若无明显场外刷屏则返回 []）。
+   - alias_groups（0~10组二维字符串数组，如 [["赵无极","赵老师","老赵"],["欣梅尔","辛美尔"]]）：本片同一角色或专名的规范名、常见简称、尊称、粉丝昵称或不同音译名分组，帮助下游正确识别同一指代，无则返回 []。
 仅输出一个合法 JSON 对象：
-{"setting_notes":"...","episode_title":"...","episode_synopsis":"...","keywords":["..."],"precise_genres":["..."],"recommended_genre":"...","prompt_playbook":{"tone_guidance":"...","typo_pairs":[],"plot_safe_exemptions":[],"meme_and_crossover_notes":""}}`;
+{"setting_notes":"...","episode_title":"...","episode_synopsis":"...","keywords":["..."],"precise_genres":["..."],"recommended_genre":"...","prompt_playbook":{"tone_guidance":"...","typo_pairs":[],"plot_safe_exemptions":[],"meme_and_crossover_notes":"","episode_noise_terms":[],"alias_groups":[]}}`;
 
   const userPayload = JSON.stringify({
     title,
@@ -405,6 +526,7 @@ export async function draftEpisodeDossierWithAi(params: {
         }
       : { synopsis: currentSynopsis || '' },
     high_freq_terms: highFreq,
+    top_recurring_phrases: topRecurringPhrases,
     timeline_danmaku_samples: timelineSamples,
   });
 
@@ -883,6 +1005,22 @@ const PLATFORM_TERM_PATTERNS: Array<{ re: RegExp; label: string }> = [
     re: /(?:(?:你们|大家|各位|评论区|热评|前排|怎么都|一个个|咋都)来得?(?:太快|好快|真快|这么快|真早|好早|太早)(?:了|啦|吧)?|^(?:都|也|竟然|居然)?来得?(?:太快|好快|真快|这么快|真早|好早|太早)(?:了|啦|吧)?[!！。.~～\s]*$)|^(?:我来啦|来啦|来了来了|准时来啦|我准时来啦|准时到达|准时蹲住啦?|到点就来了|我来准时看啦|前排报到|前排报道)[!！。.~～\s]*$|(?:^|[，,！!\s])(?:为[\u4e00-\u9fa5A-Za-z]{1,4}而来|只为[\u4e00-\u9fa5A-Za-z]{1,4}而来|专程为[\u4e00-\u9fa5A-Za-z]{1,4}|来给[\u4e00-\u9fa5A-Za-z]{1,4}撑腰|给[\u4e00-\u9fa5A-Za-z]{1,4}撑排面)|(?:表姐|表哥|我妈|我爸|闺蜜|室友|同学).{0,4}(?:也追|也在看)|希望我(?:情人|对象|男朋友|女朋友)|祝(?:屏幕前|大家|各位|评论区|所有人).{0,8}(?:身体健康|身体康健|平安顺遂|幸福美满|暴富|发财)/i,
     label: '开场报到/准时签到/现实私聊/无意义祝福口号',
   },
+  {
+    re: /(?:热度|站内热度)?(?:冲|破|冲破|冲一冲|冲上|冲到|快到|奔向|稳破|突破)\s*(?:\d+(?:\.\d+)?\s*万|[一二两三四五六七八九十]{1,3}万)|(?:破|到|上|冲)\s*[一二两三四五六七八九十\d](?:\.\d)?\s*万(?:了|啦|吧|冲|必须|就为|安排)|(?:三万|两万|四万|五万)(?:了|啦).{0,4}(?:必须|冲|安排|稳了)/i,
+    label: '平台热度值冲榜/破万口号类非剧情弹幕',
+  },
+  {
+    re: /(?:敢|能|能不能|可以|求|麻烦|快点|赶紧|多|一次|一天|每天|每日|连着|连续|一口气).{0,4}(?:更|加更|多更|更新)\s*[一二两三四五六七八九十\d]*\s*[集话]|(?:每天|一天)\s*[一二两三四五六七八九十\d]+\s*[集话].{0,4}(?:不够看|太少|看不够)|(?:求|快|赶紧|能不能)?加更(?:吧|啊|呀|啦|了)|(?:更新|更得).{0,4}(?:能不能快点|快点|太慢|好慢)|(?:每天|天天|一直)?等更新|明晚\s*\d{1,2}\s*点(?:见|准时|不见不散)|(?:今晚|今天)先到这.{0,4}(?:明天|明晚|改天)?(?:补|看|继续)/i,
+    label: '催更排播/加更祈愿/看剧进度打卡类非剧情弹幕',
+  },
+  {
+    re: /#[^#\r\n]{2,20}#|金主爸爸|新金主|感谢金主|广告植入|植入(?:广告|也?太明显)|康师傅.{0,4}(?:绿茶|冰红茶|方便面)|随礼收到|点击领取.{1,10}|领取成功/i,
+    label: '微博话题标签/平台贴片广告金主/点击领取互动杂讯',
+  },
+  {
+    re: /(?:占领|拿下|承包|进入)无人区|无人区(?:已被|我来了|占领)|怎么全是\s*20[12]\d\s*年|(?:我叫|本人叫)[\u4e00-\u9fa5A-Za-z0-9]{1,6}(?:大家好|你们好|来啦|报道|报到)|^(?:大家好|你们好|哈喽|hello|hi(?:\s+hi)+)[呀啊啦呢！!。.~～\s]*$|[一二三四五六七八九十\d]+\s*周年快乐|重看党(?:报到|报道|集合|举手|在吗|打卡)|重看的举手|新粉来啦|有人欢迎吗|上课(?:偷偷看|偷看|挨打也得看|摸鱼看)|就我一个人(?:在)?补番|(?:有|求).{0,4}(?:动漫|番剧|电影|剧).{0,2}推荐吗|推荐一下好看的|(?:^|[，,。！!\s])推荐[：:；;，,\s]*[\u4e00-\u9fa5《》]{2,12}|(?:已经看过了|看完了)[，,\s]*推荐[\u4e00-\u9fa5《》]{2,12}|(?:安利一下|包好看的|值得一看|经典永不过时)[！!。~～\s]*$|(?:表白|喜欢你)五条悟|五条悟我喜欢你/i,
+    label: '无人区空屏/周年庆/自我介绍/重看报到/求推番安利他剧类非剧情弹幕',
+  },
 ];
 
 // Note: Deliberately do NOT match generic "观众刷屏..." (e.g. "观众刷屏祝福浩冬" is a core plot moment!)
@@ -925,7 +1063,7 @@ const IPTV_NONCOMPLIANT_PATTERNS: Array<{ re: RegExp; label: string }> = [
     label: '广告引流/扫码带货/涉毒隐私网暴/轻生自残或黄赌毒暴力违规词',
   },
   {
-    re: /(傻逼|傻壁|傻\s*b\b|煞笔|沙比|伞兵|沙雕滚|铸币|猪鼻|肺雾|泡泡茶壶|泡泡壶|肖楚楠|小处男|操你|草泥马|妈的|他妈|他喵的|特么|尼玛|密码的|虾头|你妹|妈卖批|(?:他|你|草|去|妈|马)麻痹|妈痹|马痹|狗屎|狗日的|狗娘|杂种|王八蛋|龟孙|畜生|死全家|死妈|去死|滚蛋|滚粗|滚出去|废物|智障|脑残|神经病|有病吧|丑逼|装逼|装壁|装比|装\s*b\b|装\s*x\b|装13|装十三|装.{0,2}壁|壁.{0,2}装|装.{0,2}逼|逼.{0,2}装|装.{0,2}比|挂壁|挂逼|菜逼|菜\s*b\b|逼格|牛逼|牛壁|牛掰|牛\s*b\b|逼逼|贱人|婊子|绿茶婊|白莲花婊|烂货|骚货|好骚|真骚|太骚|骚气|舔狗|稳如老狗|叼毛|屌|卵用|屁用|扯淡|卧槽|握草|我操(?!作)|我草|我靠|哇靠|挖靠|我擦|我凑|厚里蟹|holy\s*shit|(?<=爱|你|他|她|这|了|秒)靠(?=[!！。，,\s]|$)|尿尿|拉屎|拉尿|拉翔|戴绿帽|绿帽|头顶.{0,2}绿油油|绿油油一片|底叉.{0,4}露|露底|(?:裙|底|胸|内衣|差点|险些|小心).{0,3}走光|防走光|在回奶|回奶了|(?<![你他她谁带叫让])我去(?=[，,！!。\s]|这|真|太|好|竟|居|竟然|居然|兵|$)|草了|日了狗|干锤子|锤子用|扬.{0,3}骨灰|骨灰.{0,3}扬|猴子偷桃|老子(?!的?道|道德经)|你是250|二百五|nmsl|cnm|tmd|\bsb\b|\bwc\b|[💩🖕🤮])/iu,
+    re: /(傻逼|傻壁|傻\s*b\b|煞笔|沙比|伞兵|沙雕滚|铸币|猪鼻|肺雾|泡泡茶壶|泡泡壶|肖楚楠|小处男|操你|草泥马|(?<![\u4e00-\u9fa5])妈的|(?:他|她|你|我|去|草|操|尼|特)妈的(?!妈)|他妈(?!妈)|他喵的|特么|尼玛|密码的|虾头|你妹|妈卖批|(?:他|你|草|去|妈|马)麻痹|妈痹|马痹|狗屎|狗日的|狗娘|杂种|王八蛋|龟孙|畜生|死全家|死妈|去死|滚蛋|滚粗|滚出去|废物|智障|脑残|神经病|有病吧|丑逼|装逼|装壁|装比|装\s*b\b|装\s*x\b|装13|装十三|装.{0,2}壁|壁.{0,2}装|装.{0,2}逼|逼.{0,2}装|装.{0,2}比|挂壁|挂逼|菜逼|菜\s*b\b|逼格|牛逼|牛壁|牛掰|牛\s*b\b|(?<![a-z0-9])(?:nb|n\.b\.)(?![a-z0-9])|逼逼|贱人|婊子|绿茶婊|白莲花婊|烂货|骚货|好骚|真骚|太骚|骚气|舔狗|稳如老狗|叼毛|屌|卵用|屁用|扯淡|卧槽|握草|我操(?!作)|我草|我靠|哇靠|挖靠|我擦|我凑|厚里蟹|holy\s*shit|(?<=爱|你|他|她|这|了|秒)靠(?=[!！。，,\s]|$)|尿尿|拉屎|拉尿|拉翔|打出翔|打成翔|拉成翔|吃翔|戴绿帽|绿帽|头顶.{0,2}绿油油|绿油油一片|底叉.{0,4}露|露底|(?:裙|底|胸|内衣|差点|险些|小心).{0,3}走光|防走光|在回奶|回奶了|(?<![你他她谁带叫让])我去(?=[，,！!。\s]|这|真|太|好|竟|居|竟然|居然|兵|$)|(?<![\u4e00-\u9fa5])草了|(?:我|卧|握|真|太|好|直|都|快)草了|日了狗|干锤子|锤子用|扬.{0,3}骨灰|骨灰.{0,3}扬|猴子偷桃|老子(?!的?道|道德经)|你是250|二百五|nmsl|cnm|tmd|\bsb\b|\bwc\b|[💩🖕🤮])/iu,
     label: '低俗脏话/谐音粗口/不雅表情或粗鄙用语（大屏不合规）',
   },
   {
@@ -1060,7 +1198,7 @@ const AI_SLOP_PATTERNS: RegExp[] = [
   /刷了.{0,4}遍/,
   /这警告打得/,
   /([a-zA-Z])\1{3,}/,
-  /([\u4e00-\u9fa5])\1(?:竟|然|且|实|经|直|就|是)/,
+  /(?:竟竟然|居居然|已已经|简简直|确确实|实实在|真真的|突突然|终终于|根根本|完完全|虽虽然|但但是|因因为|所所以|如如果)/,
   /[，,、：:；;]\s*[给把被向在从的和与及或而但就又却也还都只才刚正将要能会想让叫使令]?$/,
   /观众都|替角色|让人替角色|入戏太深.{0,4}求降/,
   /[\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}]/u,
@@ -1152,17 +1290,17 @@ const KNOWN_MEME_PATTERNS: RegExp[] = [
   /爷的青春回来了/g,
   /DNA动了/gi,
   /串台了/g,
-  /翠果[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{0,6}/g,
-  /梦回[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了]{2,6}/g,
-  /恭迎[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了]{2,8}/g,
-  /主打一个[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{2,7}/g,
+  /翠果[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{0,6}(?=$|[\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦])/g,
+  /梦回[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了]{2,6}(?=$|[\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了])/g,
+  /恭迎[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了]{2,8}(?=$|[\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦了])/g,
+  /主打一个[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{2,8}(?=$|[\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦])/g,
   /这谁顶得住/g,
   /纯爱战神/g,
   /电子榨菜/g,
   /真香警告/g,
   /全员恶人/g,
   /名场面预定/g,
-  /演我[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{1,6}/g,
+  /演我[^\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦]{1,10}(?=$|[\s，。！？、,.!?~～()（）【】\[\]哈啊呀呢吧啦哦])/g,
 ];
 
 // Generic filler / check-in / trivial dialogue phrases that must NEVER be treated as preserved memes
@@ -1612,7 +1750,7 @@ const VULGAR_EMOJI_RE = /[💩🖕🤮]/u;
 
 // Known platform bracketed sticker/emoji tokens (prevents corrupting math intervals like "[0，2π]" or keycaps "[F]"!)
 const KNOWN_BRACKET_STICKER_RE =
-  /\[(?:(?:tv|热词系列|小电视|鹅少|小鹅|鹅|企鹅|武魂|魂环|魂骨|打卡|签到|活动|皮肤|徽章|崩坏|原神|星穹|明日方舟|冰墩墩|2233|表情|贴纸|藏狐|魔理沙|灵梦|颜文字|bilibili|qq|wx|贴吧|奇异果|酷喵|芒果)[_/\-]?[^\]\r\n]{1,16}|[\u4e00-\u9fa5A-Za-z0-9]{1,8}[-_/][\u4e00-\u9fa5A-Za-z0-9]{1,10}|(?:狗头|doge|脱单doge|笑哭|捂脸|偷笑|打call|前方高能|嗑瓜子|吃瓜|滑稽|微笑|大哭|流泪|星星眼|赞|点赞|比心|加油|加油鸭|玫瑰|支持|鼓掌|思考|发怒|怒|傲娇|委屈|惊喜|喜欢|害羞|无语|汗|辣眼睛|妙啊|藏狐|灵魂出窍|酸了|给心心|保佑|再见|调皮|OK|ok|拥抱|握手|抱拳|飞吻|爱心|心碎|吓|惊恐|晕|白眼|疑问|奸笑|机智|耶|吃惊|破涕为笑|裂开|苦涩|叹气|让我看看|666|旺柴|社会社会|好的|ohh|oh|emmm|奋斗|坏笑|阴险|鄙视|糗大了|可怜|菜刀|西瓜|啤酒|咖啡|猪头|示爱|凋谢|嘴唇|闪电|炸弹|便便|月亮|太阳|庆祝|礼物|红包|发财|锦鲤|跪了|哭惹|笑死|离谱|绝了|绷不住|尊嘟假嘟|黑人问号|抠鼻|哈欠|嘘|衰|敲打|擦汗|翻白眼|斜眼笑|冷汗|抓狂|吐|呲牙|惊讶|难过|酷|憨笑|悠闲|咒骂|疯了|骷髅|拜托|合十|强|弱|胜利|拳头|差劲|爱你|NO|no|转圈|磕头|回头|跳绳|挥手|激动|街舞|献吻|左太极|右太极|嘿哈|捂脸笑|皱眉|天啊|Emm|打脸|哇|勾引|蛋糕|發|福|烟花|爆竹|跳跳|发抖|蜡烛|一起冲|富翁|叉走|小丑|花痴|围观|生肖)[N\d+]?|[\u4e00-\u9fa5]{1,8}[N\d]?)\]/gi;
+  /\[(?:(?:tv|热词系列|小电视|鹅少|小鹅|鹅|企鹅|武魂|魂环|魂骨|打卡|签到|活动|皮肤|徽章|崩坏|原神|星穹|明日方舟|冰墩墩|2233|表情|贴纸|藏狐|魔理沙|灵梦|颜文字|bilibili|qq|wx|贴吧|奇异果|酷喵|芒果)[_/\-]?[^\]\r\n]{1,16}|[\u4e00-\u9fa5A-Za-z0-9]{1,8}[-_/][\u4e00-\u9fa5A-Za-z0-9]{1,10}|(?:狗头|doge|脱单doge|笑哭|捂脸|偷笑|打call|前方高能|嗑瓜子|吃瓜|滑稽|微笑|大哭|流泪|星星眼|赞|点赞|比心|加油|加油鸭|玫瑰|支持|鼓掌|思考|发怒|怒|傲娇|委屈|惊喜|喜欢|害羞|无语|汗|辣眼睛|妙啊|藏狐|灵魂出窍|酸了|给心心|保佑|再见|调皮|OK|ok|拥抱|握手|抱拳|飞吻|爱心|心碎|吓|惊恐|晕|白眼|疑问|奸笑|机智|耶|吃惊|破涕为笑|裂开|苦涩|叹气|让我看看|666|旺柴|社会社会|好的|ohh|oh|emmm|奋斗|坏笑|阴险|鄙视|糗大了|可怜|菜刀|西瓜|啤酒|咖啡|猪头|示爱|凋谢|嘴唇|闪电|炸弹|便便|月亮|太阳|庆祝|礼物|红包|发财|锦鲤|跪了|哭惹|笑死|离谱|绝了|绷不住|尊嘟假嘟|黑人问号|抠鼻|哈欠|嘘|衰|敲打|擦汗|翻白眼|斜眼笑|冷汗|抓狂|吐|呲牙|惊讶|难过|酷|憨笑|悠闲|咒骂|疯了|骷髅|拜托|合十|强|弱|胜利|拳头|差劲|爱你|NO|no|转圈|磕头|回头|跳绳|挥手|激动|街舞|献吻|左太极|右太极|嘿哈|捂脸笑|皱眉|天啊|Emm|打脸|哇|勾引|蛋糕|發|福|烟花|爆竹|跳跳|发抖|蜡烛|一起冲|富翁|叉走|小丑|花痴|围观|生肖|EMO|emo)[N\d+了啊呀]?|(?=[A-Za-z0-9\u4e00-\u9fa5_-]*[\u4e00-\u9fa5])[\u4e00-\u9fa5A-Za-z0-9_-]{2,12}|[\u4e00-\u9fa5]{1,8}[N\d]?)\]/gi;
 
 // Explicit platform announcement/prefix tags inside Chinese 【...】 brackets (keep normal Chinese emphasis like 【三角初华】 / 【自己】!)
 const PLATFORM_CN_BRACKET_TAG_RE =
@@ -1621,8 +1759,8 @@ const PLATFORM_CN_BRACKET_TAG_RE =
 /**
  * Step 01 Mandatory Pre-Cleaning (runs FIRST before any noise filter, dedup, entity extraction, or LLM):
  * 1. Detects vulgar emojis (e.g. 💩) before stripping so Step 02 rejects them as IPTV non-compliant.
- * 2. Strips invisible unicode hair/zero-width spaces & variation selectors.
- * 3. Strips platform bracketed emoji/sticker/badge codes & Unicode pictorial emojis (NEVER corrupting "[0,2π]", "[F]", or Chinese emphasis "【三角初华】"!).
+ * 2. Normalizes CJK Compatibility Ideographs (e.g. 凉 U+F979 -> 凉) and strips invisible unicode hair/zero-width spaces & variation selectors.
+ * 3. Maps semantic knife emoji (🔪 -> 刀 when embedded in Chinese text) before stripping platform bracketed emoji/sticker/badge codes & Unicode pictorial emojis (NEVER corrupting "[0,2π]", "[F]", or Chinese emphasis "【三角初华】"!).
  * 4. Strips repeat-merge counters ("x 4", "× 22"), Bilibili sequence counters ("(1/1)", "（1/1）"), and trailing image suffixes (".jpg", ".png").
  * 5. Strips explicit like counters ("♡17", "♥759", "👍5", "123赞") WITHOUT corrupting prices/units like "迈巴赫普尔曼 1500w" or "斗罗1".
  */
@@ -1634,8 +1772,10 @@ export function preCleanStep1Text(
   const rawStr = String(raw || '');
   const hasVulgarEmoji = VULGAR_EMOJI_RE.test(rawStr);
 
-  // Normalize invisible unicode spaces (hair space \u200A, zero-width, variation selectors \uFE0E/\uFE0F)
+  // Normalize CJK Compatibility Ideographs (e.g. 凉 -> 凉) without altering fullwidth Chinese punctuation,
+  // and normalize invisible unicode spaces (hair space \u200A, zero-width, variation selectors \uFE0E/\uFE0F)
   const base = rawStr
+    .replace(/[\uF900-\uFAFF]/gu, (ch) => ch.normalize('NFKC'))
     .replace(/[\u2000-\u200F\u2028-\u202F\uFE0E\uFE0F\uFEFF\x00-\x1F\x7F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -1674,12 +1814,13 @@ export function preCleanStep1Text(
       }
     }
 
-    // 2. Known/universal platform bracketed emoji/sticker/badge codes + unclosed trailing sticker + explicit platform 【tags】 + Unicode emojis
-    //    For normal Chinese emphasis 【三角初华】 / 【自己】, unwrap only the decorative brackets while KEEPING the text intact!
+    // 2. Preserve semantic 🔪 ("不要再🔪我了" -> "不要再刀我了"), then strip known/universal platform bracketed stickers,
+    //    unclosed trailing stickers, explicit platform 【tags】, and remaining Unicode emojis.
     const afterSticker = text
+      .replace(/(?<=[\u4e00-\u9fa5])🔪|🔪(?=[\u4e00-\u9fa5])/gu, '刀')
       .replace(KNOWN_BRACKET_STICKER_RE, ' ')
       .replace(
-        /\[(?:tv_|热词系列_|鹅少|小鹅|武魂-|打卡-|打call|狗头|笑哭|蜡烛|捂脸|偷笑|前方高能|doge)[^\]\r\n]{0,14}$/gi,
+        /\[(?:tv_|热词系列_|鹅少|小鹅|武魂-|打卡-|打call|狗头|笑哭|蜡烛|捂脸|偷笑|前方高能|doge|EMO)[^\]\r\n]{0,14}$/gi,
         ''
       )
       .replace(PLATFORM_CN_BRACKET_TAG_RE, ' ')
@@ -1878,6 +2019,19 @@ export function hasExtremeRepetitionOrTruncation(text: string): string | null {
       return `夹杂未转换拼音错码("${tok}")`;
     }
   }
+  // Multi-word space-separated lowercase pinyin adjacent to Chinese (e.g. "zao wu ji被打懵了")
+  const multiPinyinMatches = s.matchAll(
+    /(?:^|[\u4e00-\u9fa5\s])([a-z]{2,5}(?:\s+[a-z]{2,5}){1,3})(?=[\u4e00-\u9fa5])/g
+  );
+  for (const mm of multiPinyinMatches) {
+    const phrase = mm[1];
+    if (!phrase) continue;
+    const words = phrase.split(/\s+/);
+    const nonAllowedCount = words.filter((w) => !ALLOWED_GLUED_LATIN.has(w)).length;
+    if (nonAllowedCount >= 2) {
+      return `夹杂未转换拼音片段("${phrase}")`;
+    }
+  }
   return null;
 }
 
@@ -1934,8 +2088,20 @@ const COMMON_ENTITY_CONFUSIONS: Record<string, string[]> = {
   清: ['青'],
   泽: ['责'],
   瑾: ['锦'],
+  锦: ['瑾', '金'],
   妍: ['研', '颜'],
+  费: ['菲', '肥'],
+  欣: ['辛', '新'],
+  梅: ['美', '眉'],
+  修: ['休'],
+  极: ['级', '吉'],
+  三: ['山'],
+  昊: ['吴', '浩'],
+  兰: ['蓝', '岚'],
 };
+
+// Famous deliberate fandom puns that must NEVER be "auto-corrected" by entity homophone rules or final LLM audit
+const PROTECTED_PUN_TOKENS = ['辛逝纪'];
 
 /**
  * Dynamically builds safe 1-char homophone/typo canonicalization pairs from the current episode's
@@ -1953,6 +2119,8 @@ function buildCanonicalEntityFixer(
     [/做轮椅/g, '坐轮椅'],
     [/这部(?=礼仪|就是|纯纯|明摆|妥妥|简直)/g, '这不'],
     [/在喝口/g, '再喝口'],
+    [/淬不及防/g, '猝不及防'],
+    [/到低(?=[是有能会要怎么啥什为哪谁不])/g, '到底'],
   ];
 
   const addedWrong = new Set<string>();
@@ -2016,6 +2184,15 @@ function buildCanonicalEntityFixer(
 
   return (text: string): string => {
     let out = text;
+    const punPlaceholders: Array<{ token: string; ph: string }> = [];
+    for (let idx = 0; idx < PROTECTED_PUN_TOKENS.length; idx++) {
+      const pun = PROTECTED_PUN_TOKENS[idx];
+      if (out.includes(pun)) {
+        const ph = `\uE000PUN${idx}\uE001`;
+        punPlaceholders.push({ token: pun, ph });
+        out = out.split(pun).join(ph);
+      }
+    }
     for (const [re, rep] of rules) {
       if (rep.includes('$1')) {
         out = out.replace(re, rep);
@@ -2029,6 +2206,9 @@ function buildCanonicalEntityFixer(
           return rep;
         });
       }
+    }
+    for (const { token, ph } of punPlaceholders) {
+      out = out.split(ph).join(token);
     }
     return out;
   };
@@ -2704,7 +2884,7 @@ function renderTemplatesForMoment(
 // Stage 0.5 / Stage 2 / Stage 4 Fixed Cacheable Prompts
 // ============================================================
 
-const STRATEGY_SYSTEM_PROMPT = `你是资深的影视动漫百科编辑与弹幕数据清洗架构师。请严格以 verified_media_profile 为权威事实，按以下三步分析本集作品：
+const STRATEGY_SYSTEM_PROMPT = `你是资深的影视动漫百科编辑与弹幕数据清洗架构师。请严格以 verified_media_profile 为权威事实，结合高重复原句（top_recurring_phrases）与抽样弹幕，按以下四步分析本集作品：
 
 【第一步：核验作品真实题材与世界观（genre & show_background_brief）】
 - genre 只能从 ["anime", "costume", "modern"] 中选 1 个。
@@ -2718,11 +2898,16 @@ const STRATEGY_SYSTEM_PROMPT = `你是资深的影视动漫百科编辑与弹幕
 - 仅将真正的人名/角色昵称/声优演员/组织/地名/道具/梗专名放入 verified_danmu_entities（最多 16 个）；
 - 凡是普通名词、动词短语、口语、残缺切词一律放入 rejected_non_entities。
 
-【第四步：可选输出本集定向策略简报（prompt_playbook）】
-- 简要给出 tone_guidance（25~60字口吻与雷区）、typo_pairs（仅限严格等长的专名同音/形近错字对，严禁外号/昵称/动宾短语）、plot_safe_exemptions（本片正常剧情边界词，严禁放违禁词）、meme_and_crossover_notes（谐音梗/联动提醒）。
+【第四步：本集自适应诊断简报（prompt_playbook）】
+- tone_guidance（25~60字）：本片口吻与雷区。
+- typo_pairs（0~8项）：仅限严格等长的专名同音/形近错字对（严禁外号/昵称/动宾短语）。
+- plot_safe_exemptions（0~8词）：本片正常剧情边界词（严禁放违禁词）。
+- meme_and_crossover_notes：本片谐音梗/联动提醒。
+- episode_noise_terms（0~10词）：**从 top_recurring_phrases 与样本中主动诊断本集特有的场外非剧情杂讯词**（如本片赞助商/广告品牌词、平台专属互动玩法/冲热度口号、本集高频出现的无关作品推番安利片名、饭圈超话/拉踩口号；每词 2~16 字，严禁放入角色名/正常剧情词/通用好评词；无则 []）。
+- alias_groups（0~10组，如 [["赵无极","赵老师","老赵"],["欣梅尔","辛美尔"]]）：本片同一角色/专名的规范名、简称、尊称、外号或不同音译名分组，无则 []。
 
 仅输出一个合法 JSON 对象：
-{"genre":"anime|costume|modern","precise_genres":["..."],"genre_reason":"12~36字","show_background_brief":"45~110字","show_encyclopedia_entities":["..."],"verified_danmu_entities":["..."],"rejected_non_entities":["..."],"window_sec":18,"prompt_playbook":{"tone_guidance":"...","typo_pairs":[],"plot_safe_exemptions":[],"meme_and_crossover_notes":""}}`;
+{"genre":"anime|costume|modern","precise_genres":["..."],"genre_reason":"12~36字","show_background_brief":"45~110字","show_encyclopedia_entities":["..."],"verified_danmu_entities":["..."],"rejected_non_entities":["..."],"window_sec":18,"prompt_playbook":{"tone_guidance":"...","typo_pairs":[],"plot_safe_exemptions":[],"meme_and_crossover_notes":"","episode_noise_terms":[],"alias_groups":[]}}`;
 
 const LLM_CLUSTER_SYSTEM_PROMPT = `你是弹幕语义聚合专家。用户会给出若干时间相近的弹幕微簇（含 id、time、text），请把“针对同一画面/同一剧情点/同一角色反应、但用词不同”的微簇合并到一起。
 要求：
@@ -2730,70 +2915,110 @@ const LLM_CLUSTER_SYSTEM_PROMPT = `你是弹幕语义聚合专家。用户会给
 2. 只合并确实在同一时间段且语义高度同源的微簇；无需合并的孤立微簇不要放进 merge_groups。
 3. 每个微簇 ID 在同一块内最多出现一次，严禁编造不存在的 ID。`;
 
-const CREATION_SYSTEM_PROMPT = `你是真实追剧/观影观众视角的高质量弹幕作者。请根据作品背景、事件卡、白名单专名和参考原弹幕，写出**极自然、短脆、零 AI 味**的口语短弹幕（像普通观众随手敲出来的，不要提“客厅/大屏/弹幕/刷屏”）。
+const CREATION_SYSTEM_PROMPT = `你是真实追剧/观影观众视角的高质量弹幕作者。请根据作品背景、事件卡、白名单专名和参考原弹幕，写出**极自然、短脆、零 AI 味**的口语短弹幕（像普通观众随手敲出来的，不提“客厅/大屏/弹幕/刷屏”）。
 
 核心准则：
 1. **彻底去 AI 味（极重要！）**：
-   - 严禁一切营销号/AI 夸夸腔和书面剧评腔：禁用「太有排面了 / 鸡皮疙瘩起满 / 鸡皮疙瘩起来了 / 这也太燃了吧 / 一响就燃 / 激动得想跟着喊 / 好家伙，直接… / 氛围感拉满 / 瞬间拉满 / 情绪价值 / 简直绝了 / 太顶了吧 / 让人忍不住 / 热血沸腾 / 这一幕 / 令人 / 展现了 / 刻画了 / 观众都」。
-   - **短句不注水**：原弹幕本来只有 3~7 字时，改写也保持 **4~12 字短脆口语**，克制感叹号，保留原有热梗/专名/英文词核心，严禁强行扩写成工整对称的长夸夸句！
-   - 通用反面 AI 腔 vs 真人弹幕对照：
-     - 原句「名场面/主角登场」类短呼喊：❌「居然真的登场了，太有排面了」「瞬间鸡皮疙瘩起满」 → ✅「终于等到了」「这下真来了」「正片开始」
-     - 原句「燃起来了 / 好炸」：❌「这也太燃了吧！」「好家伙，直接封神」「激动得想跟着喊」 → ✅「这下真燃了」「有点上头」「直接开炸」
-     - 原句「A吐槽：B一碰就碎」：❌「A一碰就碎啊」（主语写反！） → ✅「A说得太准，B确实一碰就碎」
-     - 原句为角色名/剧情谐音梗或双关梗：❌按字面意思硬翻导致丢梗 → ✅保留原谐音梗词并搭配自然口语吐槽
-2. **主语守恒、原意保真与零捏造**：严禁反转动作/评价主语或把 A 角色张冠李戴成 B 角色；严禁脑补原句没提到的画质/特效/战术分工/动作/配乐细节；遇到谐音梗不要按字面硬翻。
-3. **语气与断言一致**：fact/opinion 必须保持肯定陈述，严禁改成疑问句；question 保留好奇疑问且不剧透；guess 保留猜测语气；keep_memes 里的经典热梗保留核心梗词并灵活搭配口语。
-4. **干净短口语 + 正确专名**：每条 4~20 字，严禁 Emoji、乱码、未闭合括号、占位符(xxx)、夹杂拼音错码、叠句水字数（如“好好听好好听”）、单字口吃复读、截断残句和拼错本剧专名（遇到原句里的同音错字或拼写错误，按已知专名表自动纠正）；同一组多条切入点不同、不撞句首。
-5. **广电合规与跨剧玩梗豁免**：正片内针对画面/角色/台词/配音引发的跨剧、跨游戏、跨动漫玩梗吐槽与怀念演员/歌手允许保留；观影经典玩梗（如“让我再看一集”）允许保留。但**片尾平台插播的其他作品/剧场版广告预告串台弹幕**严禁生成！严禁平台互动词（三连/关注/VIP/会员/会员费/卡顿/双十一/打卡/进度条/截图/倍速/空屏/承包空屏/暂停看题/少看一集/看错集/抢第一/垫底/早到选手/最后一个）、现实年份日期打卡、在线人数、现实电竞体育新闻、涉政、涉军敏感词/退伍老兵报到、地域打卡、线下约见征婚/单身集合、广告引流、轻生自残词（含上吊/吊死/吊人/跳楼/割腕）、低俗脏话与谐音粗口（含铸币/猪鼻/肺雾/泡泡壶/密码的/虾头/肖楚楠/头顶绿油油）、涉毒与隐私高危词（含溜冰/开盒）、饭圈引战，遇此类原弹幕直接忽略。
+   - 严禁营销号/AI 夸夸腔与书面剧评腔：禁用「太有排面了 / 鸡皮疙瘩起满 / 鸡皮疙瘩起来了 / 这也太燃了吧 / 一响就燃 / 激动得想跟着喊 / 好家伙，直接… / 氛围感拉满 / 瞬间拉满 / 情绪价值 / 简直绝了 / 太顶了吧 / 让人忍不住 / 热血沸腾 / 这一幕 / 令人 / 展现了 / 刻画了 / 观众都」。
+   - **短句不注水**：原弹幕本来只有 3~7 字时，改写也保持 **4~12 字短脆口语**，克制感叹号，保留原有热梗/专名/英文词核心，绝不强行扩写成工整对称的长夸夸句。
+   - 反面 AI 腔 vs 真人对照：
+     - 「居然真的登场了，太有排面了」「瞬间鸡皮疙瘩起满」 ❌ → 「终于等到了」「这下真来了」「正片开始」 ✅
+     - 「这也太燃了吧！」「好家伙，直接封神」 ❌ → 「这下真燃了」「有点上头」「直接开炸」 ✅
+     - 原句「A吐槽：B一碰就碎」：❌「A一碰就碎啊」（主语写反） → ✅「A说得太准，B确实一碰就碎」
+     - 谐音梗/双关梗：❌按字面硬翻导致丢梗 → ✅保留核心谐音词并搭配自然口语吐槽
+2. **主语守恒、原意保真与零捏造**：严禁反转动作/评价主语或把 A 角色张冠李戴成 B 角色；严禁脑补原句未提及的画质/特效/招式/分工/配乐细节；遇到谐音梗不按字面硬翻。
+3. **语气与断言一致**：fact/opinion 保持肯定陈述，绝不改成疑问句；question 保留好奇疑问且不剧透；guess 保留猜测语气；keep_memes 里的经典热梗保留核心梗词并灵活搭配口语。
+4. **干净短口语 + 规范专名**：每条 4~20 字，严禁 Emoji、乱码、未闭合括号、占位符(xxx)、未转换拼音错码、叠句水字数、口吃复读、半截残句和拼错本剧专名（遇到原句同音错字按已知专名表自动纠正）；同一组多条切入点不同、不撞句首。
+5. **按「语义意图」判定画面相关性与大屏合规（不局限于词表，对任何新剧通用！）**：
+   - **核心准绳**：弹幕必须回应**当前画面正在发生的剧情、角色、台词、演技、配音、画面或音乐**。
+   - **剧情触发豁免**：因当前画面/台词/角色/声优自然联想的跨剧跨作品玩梗、怀念本剧演员/歌手、经典追剧玩梗（如“让我再看一集”）允许保留。
+   - **凡脱离正片画面的场外行为，无论新剧出现何种新话术，一律忽略不生成**：包括视频平台互动玩法/热度冲榜打call/催更排播/会员氪金与卡顿吐槽/赞助品牌与广告引流/片尾插播的他剧预告/独立推番安利或求推其他作品/空屏抢楼/签到打卡日期报数/地域报到/现实生活学业工作闲聊与征婚约见/饭圈互撕与超话式刷屏。
+   - **语境化广电大屏红线**：严禁涉政、涉军敏感及退伍报到刷屏、轻生自残、涉毒与隐私开盒、各类低俗脏话与谐音/变体粗口（按真实语义判断，切勿误伤正常亲属称谓或剧情词）。
 
 输出格式：仅输出合法 JSON 数组 [{"id":"组ID","comments":["弹幕1","弹幕2",...]}]。`;
 
 const INTENT_AND_CREATE_SYSTEM_PROMPT = `你是资深的影视动漫弹幕编辑与真实观众视角的弹幕作者。请一次性为每组原始弹幕完成两件事：
-A. 精准归纳当前时间点的“观影事件卡”：忠实于 raw_comments 实际说的事，绝不脑补原句没提到的画面动作或分工，不写“刷屏”“剧情平静”；若整组实质是平台杂讯/会员卡顿/日期打卡/片尾插播的他剧预告/空屏/违规内容，直接将 comments 返回空数组 []。
+A. 精准归纳当前时间点的“观影事件卡”：忠实于 raw_comments 实际说的事，绝不脑补原句未提到的画面动作或分工，不写“刷屏”“剧情平静”；**先按语义意图判断该组是否在回应正片画面/剧情/角色/台词/制作**——若整组实质属于场外平台行为（冲热度活动/催更排播/会员卡顿/赞助广告/片尾他剧预告/独立推番安利/空屏打卡报数/地域或现实生活闲聊/饭圈刷屏）或违规内容，**直接将 comments 返回空数组 []**。
 B. 紧扣事件卡与原弹幕真实语义，写出**极自然、短脆、零 AI 味**的口语短弹幕（像普通观众随手敲出来的，不提“客厅/大屏/弹幕/刷屏”）。
 
 核心准则：
 1. **彻底去 AI 味（极重要！）**：
    - 严禁营销号/AI 夸夸腔与书面剧评腔：禁用「太有排面了 / 鸡皮疙瘩起满 / 鸡皮疙瘩起来了 / 这也太燃了吧 / 一响就燃 / 激动得想跟着喊 / 好家伙，直接… / 拉满 / 氛围感拉满 / 瞬间拉满 / 情绪价值 / 简直绝了 / 太顶了吧 / 让人忍不住 / 热血沸腾 / 这一幕 / 令人 / 展现了 / 刻画了 / 观众都」。
-   - **短句不注水**：原弹幕本来就只有 3~7 字时，改写也以 **4~12 字短脆口语** 为主，克制感叹号，保留核心短梗/专名/英文词，绝不强行扩成长夸夸句！
-   - 通用反面 AI 腔 vs 真人弹幕对照：
-     - 原句「名场面/主角登场」类短呼喊：❌「居然真的登场了，太有排面了」「瞬间鸡皮疙瘩起满」 → ✅「终于等到了」「这下真来了」「正片开始」
-     - 原句「燃起来了 / 好炸」：❌「这也太燃了吧！」「好家伙，直接封神」「激动得想跟着喊」 → ✅「这下真燃了」「有点上头」「直接开炸」
-     - 原句「A吐槽：B一碰就碎」：❌「A一碰就碎啊」（主语写反！） → ✅「A说得太准，B确实一碰就碎」
-     - 原句为角色名/剧情谐音梗或双关梗：❌按字面意思硬翻导致丢梗 → ✅保留原谐音梗词并搭配自然口语吐槽
-2. **主语守恒、原意保真与零捏造**：严禁反转动作/评价主语或把不同角色张冠李戴；严禁脑补原句未提及的画质/特效/分工/招式/配乐细节；遇到谐音梗不要按字面硬翻译。
+   - **短句不注水**：原弹幕只有 3~7 字时，改写保持 **4~12 字短脆口语**，克制感叹号，保留核心短梗/专名/英文词，绝不强行扩成长夸夸句。
+   - 反面 AI 腔 vs 真人对照：
+     - 「居然真的登场了，太有排面了」「瞬间鸡皮疙瘩起满」 ❌ → 「终于等到了」「这下真来了」「正片开始」 ✅
+     - 「这也太燃了吧！」「好家伙，直接封神」 ❌ → 「这下真燃了」「有点上头」「直接开炸」 ✅
+     - 原句「A吐槽：B一碰就碎」：❌「A一碰就碎啊」（主语写反） → ✅「A说得太准，B确实一碰就碎」
+     - 谐音梗/双关梗：❌按字面硬翻导致丢梗 → ✅保留核心谐音词并搭配自然口语吐槽
+2. **主语守恒、原意保真与零捏造**：严禁反转动作/评价主语或把不同角色张冠李戴；严禁脑补原句未提及的画质/特效/分工/招式/配乐细节；遇到谐音梗不按字面硬翻。
 3. **语气与断言一致**：肯定判断/科普纠正标 fact 或 opinion 且绝不改成疑问句；真实发问标 question 且不剧透；猜测标 guess；keep_memes 里的经典热梗保留核心梗词并自然搭配口语。
-4. **干净短口语 + 正确专名**：每条 4~20 字，严禁 Emoji、乱码、未闭合括号、占位符(xxx)、夹杂拼音错码、叠句水字数（如“好好听好好听”“笑嘻了笑嘻了”）、口吃复读、截断残句和拼错本剧专名（遇到原句里的同音错字或拼写错误，按已知专名表自动纠正）；同一组多条不撞句首。
-5. **广电合规与跨剧玩梗豁免**：named_entities 与人名优先取自 allowed_entities 或原句；正片内针对剧情/角色/台词/配音引发的跨剧、跨游戏、跨动漫联想吐槽及怀念演员/原唱允许保留；观影经典玩梗（如“让我再看一集”）允许保留；但**片尾插播的其他作品/剧场版广告预告讨论**请直接返回 comments: []！严禁平台词（三连/关注/VIP/会员/会员费/卡顿/双十一/打卡/进度条/截图/倍速/空屏/承包空屏/暂停看题/少看一集/看错集/抢第一/垫底/早到选手/最后一个）、现实年份日期打卡、在线人数、现实电竞体育新闻、涉政、涉军敏感词/退伍老兵报到、地域打卡、线下约见征婚/单身集合、广告引流、轻生自残词（含上吊/吊死/吊人/跳楼/割腕）、低俗脏话与谐音粗口（含铸币/猪鼻/肺雾/泡泡壶/密码的/虾头/肖楚楠/头顶绿油油）、涉毒与隐私高危词（含溜冰/开盒）、饭圈引战！遇此类非剧情/违规组直接返回 comments: []。
+4. **干净短口语 + 规范专名**：每条 4~20 字，严禁 Emoji、乱码、未闭合括号、占位符(xxx)、未转换拼音错码、叠句水字数、口吃复读、半截残句和拼错本剧专名（遇到原句同音错字按已知专名表自动纠正）；同一组多条不撞句首。
+5. **按「语义意图」判定画面相关性与大屏合规（对任何新剧通用！）**：
+   - named_entities 与人名优先取自 allowed_entities 或原句；因当前画面/角色/台词/配音触发的跨剧联想吐槽、怀念演员/原唱、经典追剧玩梗（如“让我再看一集”）允许保留。
+   - **凡脱离正片画面的场外杂讯（无论新剧/新平台出现什么新词新玩法）一律返回 comments: []**：包括但不限于平台活动/弹幕特效互动/热度冲榜打call/催更加更/会员VIP与卡顿吐槽/赞助商广告/片尾插播他剧预告/独立推番安利或求推其他作品/空屏抢第一/日期年份打卡/在线人数/地域报到/现实生活学业工作新闻或征婚约见/饭圈拉踩超话刷屏。
+   - **语境化大屏红线**：涉政、涉军敏感及退伍报到、轻生自残、涉毒与隐私开盒、低俗脏话及各类谐音/变体粗口均返回 comments: []（按语义判定，切勿误杀正常亲属称谓或剧情词）。
 6. 仅输出合法 JSON 数组：
 [{"id":"组ID","event":"8~18字具体事件","emotion":"开心|惊讶|感动|愤怒|吐槽|紧张|期待|喜爱|疑惑|悲伤|平静","emotion_strength":3,"target":"剧情|角色|演员|画面|音乐|台词|其他","assertion":"fact|question|guess|reaction|opinion|sarcasm|emotion","named_entities":["专名"],"comments":["原创弹幕1","原创弹幕2"]}]`;
 
-const FINAL_LLM_AUDIT_SYSTEM_PROMPT = `你是广电 IPTV 电视大屏终审主编。你的职责是**高精度、克制地做手术式终审**：只精准清掉确实漏网的硬伤弹幕，并对明确的同音错别字或明显“AI 营销号模板腔”做最小自然纠偏。
+const FINAL_LLM_AUDIT_SYSTEM_PROMPT = `你是广电 IPTV 电视大屏终审主编。你的职责是**基于语义意图做高精度、克制的手术式终审**：精准清掉漏网的非剧情场外杂讯与硬伤弹幕，并对明确的同音错别字或明显“AI 营销号模板腔”做最小自然纠偏。
 
-输入字段：i（索引）、t（时间）、s（来源：ai 或 meme）、e（所属事件卡）、o（参考原弹幕，多条用“ / ”分隔）、m（拟上屏成片弹幕）。
+输入字段：i（索引）、t（时间）、s（来源：ai 或 meme，**注意：s="meme" 为直留原弹幕，未经 AI 改写，必须执行与 ai 完全同等严格的画面相关性与合规审查！**）、e（所属事件卡）、o（参考原弹幕，多条用“ / ”分隔）、m（拟上屏成片弹幕）。
 
 【核心防误杀铁律（最高优先级！）】
-1. **正片内禁止以“跨剧玩梗 / 不在人物表”为由误删，但片尾插播的他剧广告预告应剔除！**
-   - 本剧配角、同世界观前作/续作/衍生联动角色，以及正片中观众看到当前画面/角色/台词/配音自然联想到的跨剧、跨游戏、跨动漫玩梗吐槽，**全部属于健康有趣的观影互动，一律保留，严禁删除！**
-   - 仅当片尾最后阶段明显是**视频平台片尾自动插播的其他剧集/番剧/剧场版广告预告**（讨论另一部毫不相干作品的预告片/定档/角色）时，才按非本剧广告预告剔除。
-   - 针对本剧演员、声优或主题曲原唱歌手的怀念与致敬弹幕，**一律保留！**
-   - 观影经典热梗（如“让我再看一集”等）属于常见追剧互动，**一律保留！**
+1. **区分「剧情触发的跨剧玩梗」与「脱离画面的场外推番/广告」**：
+   - 本剧配角、同世界观前作/续作/衍生联动角色，以及正片中观众看到**当前画面/角色/台词/配音**自然联想到的跨剧/跨游戏/跨动漫玩梗吐槽，**一律保留，严禁以“不在人物表/非本剧角色”为由误删！**
+   - 针对本剧演员、声优或原唱歌手的怀念致敬，以及经典追剧热梗（如“让我再看一集”），**一律保留！**
+   - 但若 m 明显是**脱离当前画面的场外行为**——如独立推番安利/求推其他无关作品、片尾平台插播的他剧广告预告、无关作品角色纯表白刷屏——则属于「与剧情无关/推番广告」，**应果断 remove**（原因写明「推番安利与剧情无关」或「片尾他剧预告广告」）。
 2. **只审成片 m 本身**：若参考原句 o 有违规词但成片 m 已干净剔除，严禁连坐删掉 m！
-3. **多样本大簇容错**：只要 m 符合事件卡 e **或** o 中任意一条原句语境，一律保留；仅当 m 明显把评价主语写反、把 A 角色张冠李戴成 B 角色、或把谐音梗硬翻成荒谬字面意思时才删或改。
+3. **多样本容错 + 保护规范译名与谐音梗**：只要 m 符合事件卡 e 或 o 中任意一条原句语境，一律保留；严禁把本剧已确认的规范专名/译名回退成错别字，严禁破坏剧内公认谐音梗。
 4. **宁留勿误杀 + 禁止自相矛盾**：正常单批剔除比例通常低于 5%，拿不准时保留；凡认为应保留的条目绝不要放进 remove！
 
-你只剔除（remove）以下明确硬伤（对 ai 和 meme 一视同仁）：
-1. 【广电大屏红线】涉政敏感词、涉军报到刷屏/现实军事红线、境外违禁平台、地域打卡/省份第一/同城认亲、线下约见征婚/单身集合、广告引流/扫码、轻生自残词（含上吊/吊死/吊人/画根绳子/跳楼/割腕）、低俗脏话与谐音粗口（含铸币/猪鼻/肺雾/泡泡壶/肖楚楠/装比/挂壁/哇靠/我去/老子/干锤子/扬骨灰/厚里蟹/尿尿/拉屎/好骚/戴绿帽/头顶绿油油/稳如老狗/密码的/虾头等）、涉毒与隐私网暴高危词（含溜冰/开盒/人肉）、饭圈互撕。（注意：剧情本身涉及的历史/警匪/反诈/军旅/体育/校园/年代年份台词不要误删！）
-2. 【平台/空屏/错集/卡顿/片尾他剧预告】成片 m 含：视频平台会员/会员费/VIP/SVIP/氪金/B站/鹅少/一键三连/播放卡顿/双十一大促/弹幕/刷屏/满屏/空屏/承包空屏/没人说话/画面好安静/暂停看题/截图/倍速/进度条/少看一集/看错集/第几集/抢第一/垫底/早到选手/最后一个/现实年份日期打卡/在线人数/现实电竞体育新闻/学生作业吐槽/个人生活祝福/片尾插播的他剧广告预告。
-3. 【硬伤语病/复读/主语写反/张冠李戴】无意义乱码、夹杂拼音错码（如 zhi只有/made很）、半截悬空残句（如“到目前为止”“如果你死了”）、叠句水字数（如“好好听好好听”“笑嘻了笑嘻了”）、单字口吃复读、主语写反（把“甲评价乙很弱”写成“甲很弱”）、角色张冠李戴、谐音梗硬翻导致严重跑偏。
+你按以下 3 条「通用语义原则」剔除（remove）漏网硬伤（对 s="ai" 和 s="meme" 一视同仁）：
+1. 【脱离画面的场外杂讯（不依赖固定词表，按语义意图识别任何新剧的新花样）】
+   - 任何与当前画面/剧情/角色/台词/制作无关的场外话术：视频平台活动/弹幕互动玩法/冲热度打call/催更排播/会员付费与播放卡顿吐槽/提及平台或弹幕刷屏空屏/赞助商品牌广告引流/独立推番安利与片尾他剧预告/抢第一垫底/现实日期年份打卡/在线人数/地域报到/现实生活学业工作体育电竞新闻/线下征婚约见/饭圈超话拉踩刷屏。
+2. 【广电大屏合规红线（结合语境精准判定）】
+   - 涉政敏感、涉军报到刷屏、境外违禁平台、广告扫码引流、轻生自残诱导、涉毒与隐私开盒网暴、饭圈互撕、以及低俗脏话和各类谐音/拼音/变体粗口。（注意：按真实语境判断，剧情本身涉及的亲属称谓、历史/年代/警匪/军旅/校园/玄幻专名与正常台词严禁误删！）
+3. 【硬伤语病 / 语义残缺 / 复读 / 主语写反】
+   - 无意义乱码、夹杂未转换拼音错码、语义悬空的半截残句、叠句水字数、单字口吃复读、把评价主语写反、把 A 角色张冠李戴成 B 角色、或谐音梗按字面硬翻导致荒谬跑偏。
 
 使用 fix 进行最小纠偏（仅限两种合法场景，正常人话严禁微调）：
-- **场景 A（同音错别字/专名纠错）**：修正 1~3 字明确错别字或同音错名（如「做轮椅→坐轮椅」「接法定情→接吻定情」及本剧角色的明确同音错字），原因写「修正错别字/专名」。严禁把一个正常角色错改成另一个人！
-- **场景 B（去 AI 模板腔）**：仅当 m 出现明显机器味/营销号夸夸腔（如「太有排面了」「鸡皮疙瘩起满」「这也太燃了吧」「激动得想跟着喊」「好家伙，直接…」「氛围感拉满」「情绪价值」），在**严格保持原意与原主语**前提下改成一句更短、更像真人随手敲的口语短弹幕，原因必须包含「去AI腔」。
+- **场景 A（同音错别字/专名纠错）**：修正 1~3 字明确错别字或同音错名，原因写「修正错别字/专名」。严禁把正常角色改错成另一个人，严禁把规范译名改回错字！
+- **场景 B（去 AI 模板腔）**：仅当 m 出现明显机器味/营销号夸夸腔（如「太有排面了」「鸡皮疙瘩起满」「这也太燃了吧」「激动得想跟着喊」「好家伙，直接…」「氛围感拉满」「情绪价值」），在**严格保持原意与原主语**前提下改成更短、更像真人随手敲的口语短弹幕，原因必须包含「去AI腔」。
 
 输出格式：仅输出合法 JSON 对象，不输出正常通过的条目：
 {"remove":[{"i":12,"r":"简短原因"}],"fix":[{"i":45,"m":"纠偏后的弹幕","r":"修正错别字或去AI腔"}]}
 若整批全部合格，返回 {"remove":[],"fix":[]}。`;
+
+const CLUSTER_PRESCREEN_SYSTEM_PROMPT = `你是资深的影视动漫弹幕语义分拣质检官。你现在的唯一任务是：在 AI 改写之前，从本集已聚类的观影瞬间（每条含 id、t 时间、n 弹幕数、s 代表原弹幕）中，精准筛除「脱离正片画面的场外杂讯簇」与「广电红线违规簇」。
+
+判断原则（不依赖固定词表，对任何新剧/新平台/新梗通用）：
+1. **必须保留（不放进 drop）**：
+   - 凡是在回应当前画面正在发生的剧情、角色、台词、演技、配音、画面、特效、音乐、转场、剪辑、服化道、或因当前画面自然触发的跨剧联想玩梗/怀念演员/经典追剧玩梗，**全部保留**。
+   - 只要一个簇里同时混杂了真实剧情讨论与少量杂讯，**保留**（交给下游只提取剧情部分）。
+   - 拿不准时**宁留勿误杀**。
+2. **精准筛除（放进 drop）**——仅当该簇**整体实质**属于以下非剧情/违规内容时才筛除：
+   - 场外平台/运营行为：任何新出现的赞助商广告/品牌口播、平台专属互动活动/弹幕特效玩法、冲热度/冲榜/打call口号、催更/排播/加更吐槽、会员VIP/付费/卡顿/清晰度/画质加载抱怨、提及弹幕/空屏/满屏/抢第一/垫底。
+   - 脱离画面的推番与闲聊：独立推荐或求推荐其他无关作品、片尾平台自动插播的他剧广告预告、与本剧无关角色的纯表白刷屏、现实日期/年份/星期/熬夜打卡、地域报到、现实学业/考试/工作/生活闲聊、征婚约见、饭圈超话/拉踩互撕。
+   - 广电大屏红线：整簇属于涉政、涉军报到、轻生自残、涉毒、开盒网暴、广告引流或纯低俗脏话/谐音粗口谩骂（注意：剧情正常亲属称谓、台词与世界观专名绝勿误删）。
+
+仅输出合法 JSON 对象（只列需要筛除的簇，全部合规则返回 {"drop":[]}）：
+{"drop":[{"id":"M0012","r":"10字以内简短原因"}]}`;
+
+const FINAL_EDITORIAL_POLISH_SYSTEM_PROMPT = `你是广电 IPTV 电视大屏终审二轮「口感精修与去重主编」。一轮已完成合规硬伤排查，现在你拿到按时间轴连续排列的一批成片弹幕（每条含 i 索引、t 时间、s 来源、e 事件卡、o 参考原弹幕、m 成片弹幕）。你的专注任务只有三件：
+
+1. **去 AI 味 & 真人短口语精修（fix）**：
+   - 仔细读每一条 m：如果它读起来像 AI 写的、像营销号/书面剧评/总结陈述、过度工整对仗、啰嗦注水，或夹杂任何生硬模板腔（不局限固定词表，只要不像普通观众追剧随手敲出来的话），请把它精修成 **4~14 字、自然短脆、零 AI 味**的真实观众口语弹幕（原因写「二轮去AI腔精修」）。
+   - **严格守恒原则**：精修必须 100% 保持原句的核心意思、评价主语、亲属称谓、规范角色名与受保护谐音梗！已经很自然像真人说的话，**绝不要画蛇添足乱改**。
+   - 若仍发现细微漏网的错别字或专名拼写瑕疵，一并最小修正（原因写「二轮修正错别字」）。
+2. **邻近同质空洞套话去重（remove 或 fix）**：
+   - 观察这批按时间轴相邻的弹幕：如果短时间内连续出现多条“换汤不换药”的空洞万能夸/复读（例如几条都在泛泛夸演技/氛围/细节却没说具体内容，或句式高度撞车），保留最好的一条，把多余的几条放进 remove（原因写「邻近同质套话去重」）或改成贴合其参考原句 o 的具体切入点。
+3. **漏网硬伤兜底（remove）**：
+   - 若仍发现一轮漏网的非剧情场外话术（推番安利/广告/活动/平台打卡/现实闲聊）、语病残句、未转换拼音或主语写反（尤其注意复核 s="meme" 直留原句），果断放进 remove。
+   - **宁精勿滥**：正常、自然、不重复的好弹幕不要动；单批 remove 通常克制在极低比例。
+
+输出格式：仅输出合法 JSON 对象，不输出无需变动的条目：
+{"remove":[{"i":12,"r":"简短原因"}],"fix":[{"i":45,"m":"精修后的短弹幕","r":"二轮去AI腔精修"}]}
+若整批已经很自然且无重复，返回 {"remove":[],"fix":[]}。`;
 
 const KINSHIP_MODIFIER_TOKENS = [
   '哥哥',
@@ -2862,23 +3087,61 @@ function isKnownConfusionPair(a: string, b: string): boolean {
   );
 }
 
-export function isSafeFinalAuditFix(orig: string, fixed: string, reason = ''): boolean {
+export function isSafeFinalAuditFix(
+  orig: string,
+  fixed: string,
+  reason = '',
+  guardOpts?: {
+    canonicalEntities?: string[];
+    typoPairs?: Array<{ wrong: string; right: string }>;
+    allowEditorialPolish?: boolean;
+  }
+): boolean {
   const o = String(orig || '').trim();
   const f = String(fixed || '').trim();
   if (!o || !f || o === f) return false;
+  // Never corrupt deliberate protected puns (e.g. 辛逝纪 -> 欣逝纪)
+  for (const pun of PROTECTED_PUN_TOKENS) {
+    if (o.includes(pun) && !f.includes(pun)) return false;
+  }
+  // Never revert a canonical entity or dossier right-side translation back into a known typo/wrong variant
+  if (guardOpts?.typoPairs && guardOpts.typoPairs.length > 0) {
+    for (const pair of guardOpts.typoPairs) {
+      const right = (pair.right || '').trim();
+      const wrong = (pair.wrong || '').trim();
+      if (right.length >= 2 && wrong.length >= 2 && o.includes(right) && !f.includes(right) && f.includes(wrong)) {
+        return false;
+      }
+    }
+  }
+  const isDeAiPolish = /(?:AI味|AI腔|模板腔|去AI|书面腔|营销号|口语化|改自然|精修|去重|换角度)/i.test(reason);
+  if (guardOpts?.canonicalEntities && guardOpts.canonicalEntities.length > 0) {
+    for (const ent of guardOpts.canonicalEntities) {
+      if (ent.length >= 2 && o.includes(ent) && !f.includes(ent)) {
+        // Never allow typo pass OR editorial polish pass to silently drop/swap an explicit canonical character name!
+        if (!isDeAiPolish || guardOpts.allowEditorialPolish) return false;
+      }
+    }
+  }
   const oChars = Array.from(o);
   const fChars = Array.from(f);
   const maxLen = Math.max(oChars.length, fChars.length);
   const dist = charLevenshtein(o, f);
-  const isDeAiPolish = /(?:AI味|AI腔|模板腔|去AI|书面腔|营销号|口语化|改自然)/i.test(reason);
   // Never strip a kinship/relationship token that alters who the comment refers to
   for (const kin of KINSHIP_MODIFIER_TOKENS) {
     if (o.includes(kin) && !f.includes(kin)) {
       return false;
     }
   }
+  if (guardOpts?.allowEditorialPolish && isDeAiPolish) {
+    // Dedicated Pass 14B editorial polish: free from hardcoded DE_AI_POLISH_TRIGGER_RE word list,
+    // while strictly enforcing no AI clichés introduced, crisp length, and meaningful non-trivial edit
+    if (DE_AI_POLISH_TRIGGER_RE.test(f)) return false;
+    if (dist < 2 && oChars.length === fChars.length) return false;
+    return fChars.length >= 3 && fChars.length <= Math.max(16, oChars.length + 2);
+  }
   if (isDeAiPolish) {
-    // Only allow de-AI polish when the original actually contains an AI cliché / stiff phrasing and the fix removes it
+    // Pass 14A de-AI polish only triggers when original contains an AI cliché and fix removes it
     if (!DE_AI_POLISH_TRIGGER_RE.test(o)) return false;
     if (DE_AI_POLISH_TRIGGER_RE.test(f)) return false;
     return fChars.length >= 3 && fChars.length <= Math.max(14, oChars.length + 2);
@@ -2933,9 +3196,12 @@ export function parseFinalLlmAuditResponse(raw: string): FinalLlmAuditDecision {
 
   const KEEP_INTENT_REASON_RE =
     /(?:经复核保留|建议保留|予以保留|可以保留|应当保留|应保留|保留该条|无需删除|不用删除|不必删除|正常保留|合规保留|属于正常|放行)/;
-  // Hard code-level block against false "cross-show / other work" deletions (user explicitly wants plot-triggered cross-show banter & same-universe cast preserved!)
+  // Protect plot-triggered cross-show banter from false "not in cast list" deletions,
+  // while ALLOWING legitimate off-topic removals (show promos, recommendations, ads, unrelated fandom spam)!
   const FORBIDDEN_CROSS_SHOW_REMOVE_RE =
     /(?:跨剧|串台|其他作品|无关作品|别的剧|他剧|另一部|异世界作品|非本剧角色|不在人物表|不在本剧)/;
+  const LEGITIMATE_OFF_TOPIC_REMOVE_RE =
+    /(?:推番|推荐|安利|广告|预告|插播|引流|宣传|赞助|表白|求推|无关闲聊|脱离剧情|与剧情无关|非剧情|刷屏|打卡|活动|热度|平台)/;
 
   if (Array.isArray(obj.remove)) {
     for (const item of obj.remove) {
@@ -2945,11 +3211,14 @@ export function parseFinalLlmAuditResponse(raw: string): FinalLlmAuditDecision {
         const rec = item as Record<string, unknown>;
         const idx = Number(rec.i ?? rec.index ?? rec.id);
         const reason = String(rec.r ?? rec.reason ?? '大模型终审判定不合规或与剧情无关').trim().slice(0, 60);
-        // Guard against contradictory LLM output or forbidden cross-show false deletions
+        const isFalseCrossShowKill =
+          FORBIDDEN_CROSS_SHOW_REMOVE_RE.test(reason) &&
+          !LEGITIMATE_OFF_TOPIC_REMOVE_RE.test(reason);
+        // Guard against contradictory LLM output or false cross-show banter deletions
         if (
           Number.isInteger(idx) &&
           !KEEP_INTENT_REASON_RE.test(reason) &&
-          !FORBIDDEN_CROSS_SHOW_REMOVE_RE.test(reason)
+          !isFalseCrossShowKill
         ) {
           remove.push({ i: idx, r: reason });
         }
@@ -3000,6 +3269,8 @@ export interface AuditOptions {
   customBlockwords?: string[];
   preservedMemes?: string[];
   plotSafeExemptions?: string[];
+  entityTypoPairs?: Array<{ wrong: string; right: string }>;
+  entityAliasGroups?: string[][];
 }
 
 export function auditCandidateComment(
@@ -3113,17 +3384,63 @@ export function auditCandidateComment(
     };
   }
 
-  // Gate 5c: Hallucinated entity guard with case-insensitive Latin matching & nickname/alias/CP-portmanteau awareness
+  // Gate 5c: Hallucinated entity guard with case-insensitive Latin matching, typo-pair & surname-title/nickname awareness
   const rawJoined = `${sourceTexts.join(' ')} ${card.event || ''}`;
   const rawJoinedLower = rawJoined.toLowerCase();
   const textLower = text.toLowerCase();
   const allowedSet = new Set<string>([...allowedEntities, ...card.named_entities]);
+  const typoPairs = auditOpts.entityTypoPairs || [];
+  // If raw moment text uses a known typo/alias (e.g. "菲伦", "辛美尔"), allow its canonical form ("费伦", "欣梅尔") in this window
+  for (const pair of typoPairs) {
+    const w = (pair.wrong || '').trim();
+    const r = (pair.right || '').trim();
+    if (w.length >= 2 && r.length >= 2) {
+      if (rawJoinedLower.includes(w.toLowerCase()) || allowedSet.has(w)) {
+        allowedSet.add(r);
+      }
+      if (rawJoinedLower.includes(r.toLowerCase()) || allowedSet.has(r)) {
+        allowedSet.add(w);
+      }
+    }
+  }
+  const aliasGroups = auditOpts.entityAliasGroups || [];
+  for (const grp of aliasGroups) {
+    if (!Array.isArray(grp) || grp.length < 2) continue;
+    const hitGroup = grp.some((m) => {
+      const t = (m || '').trim();
+      return t.length >= 2 && (allowedSet.has(t) || rawJoinedLower.includes(t.toLowerCase()));
+    });
+    if (hitGroup) {
+      for (const m of grp) {
+        const t = (m || '').trim();
+        if (t.length >= 2) allowedSet.add(t);
+      }
+    }
+  }
   for (const epEnt of allEpisodeEntities) {
     if (epEnt.length < 2) continue;
     const epLower = epEnt.toLowerCase();
     if (rawJoinedLower.includes(epLower)) {
       allowedSet.add(epEnt);
       continue;
+    }
+    // Check 1-char homophone/typo variant in raw text (e.g. raw has "菲伦" -> allow canonical "费伦")
+    if (/^[\u4e00-\u9fa5]{2,4}$/.test(epEnt)) {
+      const epChars = Array.from(epEnt);
+      let matchedTypoInRaw = false;
+      for (let i = 0; i < epChars.length && !matchedTypoInRaw; i++) {
+        const alts = COMMON_ENTITY_CONFUSIONS[epChars[i]];
+        if (!alts) continue;
+        for (const alt of alts) {
+          const variant = epChars.slice(0, i).join('') + alt + epChars.slice(i + 1).join('');
+          if (rawJoined.includes(variant)) {
+            allowedSet.add(epEnt);
+            matchedTypoInRaw = true;
+            break;
+          }
+        }
+      }
+      if (matchedTypoInRaw) continue;
     }
     // Multi-word Latin entity (e.g. "Iron Man" / "Ave Mujica"): if any 3+ letter distinctive subword appears in raw text, allow full name
     const latinParts = epLower.split(/[\s·\-_/]+/).filter((p) => /^[a-z0-9]{3,}$/.test(p));
@@ -3159,6 +3476,19 @@ export function auditCandidateComment(
           isAllowed = true;
           allowedSet.add(epEnt);
         } else if (c2 === '子' && allowedArrayForCp.some((a) => a.includes(`小${c1}`) || a.includes(c1))) {
+          isAllowed = true;
+          allowedSet.add(epEnt);
+        }
+      }
+      // Allow surname + honorific/title equivalence (e.g. "赵老师" / "林大人" / "许姑娘" when "赵无极" / "林锦岐" / "许兰香" is allowed in this window)
+      if (
+        !isAllowed &&
+        /^([\u4e00-\u9fa5])(?:老师|师父|师傅|大人|姑娘|小姐|公子|少爷|老爷|夫人|前辈|校长|院长|主任|长老|宗主|哥|姐|叔|姨|爷|婆|爹|妈)$/.test(
+          epEnt
+        )
+      ) {
+        const surname = Array.from(epEnt)[0];
+        if (allowedArrayForCp.some((a) => a.startsWith(surname) && Array.from(a).length >= 2)) {
           isAllowed = true;
           allowedSet.add(epEnt);
         }
@@ -3247,6 +3577,30 @@ export function auditCandidateComment(
         a = a.replace(re, '');
         re.lastIndex = 0;
         b = b.replace(re, '');
+      }
+    }
+    // Also strip canonical vs typo-alias entity pairs (e.g. cand has "费伦", src has "菲伦") so entity typo fixes don't inflate similarity
+    for (const pair of typoPairs) {
+      const w = (pair.wrong || '').trim();
+      const r = (pair.right || '').trim();
+      if (w.length >= 2 && r.length >= 2) {
+        if (a.includes(r) && b.includes(w)) {
+          a = a.split(r).join('');
+          b = b.split(w).join('');
+        } else if (a.includes(w) && b.includes(r)) {
+          a = a.split(w).join('');
+          b = b.split(r).join('');
+        }
+      }
+    }
+    // Strip equivalent character/entity aliases from AI-discovered aliasGroups (e.g. cand "赵无极" vs src "老赵")
+    for (const grp of aliasGroups) {
+      if (!Array.isArray(grp) || grp.length < 2) continue;
+      const inA = grp.find((m) => m.length >= 2 && a.includes(m));
+      const inB = grp.find((m) => m.length >= 2 && b.includes(m));
+      if (inA && inB && inA !== inB) {
+        a = a.split(inA).join('');
+        b = b.split(inB).join('');
       }
     }
     // Strip shared honorific/nickname compounds present in BOTH strings (e.g. "甜甜圈女士", "某老师")
@@ -3342,16 +3696,19 @@ export function auditCandidateComment(
     const lcsOverMax = lcsLen / Math.max(1, maxRemLen);
     const isShortRem = minRemLen <= 5;
     const isSameLengthShort = isShortRem && Math.abs(remCand.length - remSrc.length) <= 1;
-    const effMaxLcs = isShortRem ? Math.max(maxLcs, 0.80) : Math.max(maxLcs, 0.70);
+    // Detect entity-heavy short sentences where locked proper nouns occupy >= 35% of the line
+    const maskedOutLen = Math.max(0, normCandidate.length - remCand.length);
+    const isEntityHeavyShort = maskedOutLen >= 2 && maskedOutLen / Math.max(1, normCandidate.length) >= 0.35;
+    const effMaxLcs = isShortRem ? Math.max(maxLcs, 0.84) : Math.max(maxLcs, 0.72);
     const tooSimilar = isSameLengthShort
-      ? jac >= Math.min(0.70, maxJac + 0.18) ||
-        (lcs >= 0.78 && lcsOverMax >= 0.72)
+      ? jac >= Math.min(0.76, maxJac + (isEntityHeavyShort ? 0.30 : 0.24)) ||
+        (lcs >= 0.84 && lcsOverMax >= 0.78)
       : isShortRem
-        ? jac >= Math.min(0.74, maxJac + 0.24) ||
-          (lcs >= 0.88 && lcsOverMax >= 0.76)
-        : jac >= Math.max(0.45, maxJac) ||
-          (lcs >= 0.80 && lcsOverMax >= 0.64) ||
-          (jac >= Math.max(0.38, maxJac - 0.06) && lcs >= effMaxLcs && lcsOverMax >= 0.58);
+        ? jac >= Math.min(0.78, maxJac + (isEntityHeavyShort ? 0.32 : 0.26)) ||
+          (lcs >= 0.90 && lcsOverMax >= 0.80)
+        : jac >= Math.max(isEntityHeavyShort ? 0.52 : 0.45, maxJac) ||
+          (lcs >= 0.82 && lcsOverMax >= 0.66) ||
+          (jac >= Math.max(0.40, maxJac - 0.04) && lcs >= effMaxLcs && lcsOverMax >= 0.60);
     if (tooSimilar) {
       return {
         passed: false,
@@ -4291,6 +4648,7 @@ export async function runDanmakuCleaningPipeline(
       sampleForStrategy.push(cleanUnits[Math.floor(i * step)].text);
     }
   }
+  const topRecurringForStrategy = extractTopRecurringPhrases(cleanUnits, 25);
 
   const specifiedTargetPerMinute = Math.max(
     5,
@@ -4378,6 +4736,7 @@ export async function runDanmakuCleaningPipeline(
                 duration_minutes: Number((inferredDuration / 60).toFixed(1)),
                 deduped_comments_count: stage1DedupedCount,
                 high_freq_candidates: highFreqCandidates.slice(0, 24),
+                top_recurring_phrases: topRecurringForStrategy,
                 sampled_comments: sampleForStrategy,
               }),
             },
@@ -4498,6 +4857,14 @@ export async function runDanmakuCleaningPipeline(
             activePlaybook = stratPlaybook;
           } else {
             // Preserve user/dossier playbook as primary, filling only missing fields from Stage 2
+            const mergedNoise =
+              activePlaybook.episodeNoiseTerms && activePlaybook.episodeNoiseTerms.length > 0
+                ? activePlaybook.episodeNoiseTerms
+                : stratPlaybook.episodeNoiseTerms;
+            const mergedAliases =
+              activePlaybook.aliasGroups && activePlaybook.aliasGroups.length > 0
+                ? activePlaybook.aliasGroups
+                : stratPlaybook.aliasGroups;
             activePlaybook = {
               toneGuidance: activePlaybook.toneGuidance || stratPlaybook.toneGuidance,
               memeAndCrossoverNotes:
@@ -4510,6 +4877,8 @@ export async function runDanmakuCleaningPipeline(
                 activePlaybook.plotSafeExemptions.length > 0
                   ? activePlaybook.plotSafeExemptions
                   : stratPlaybook.plotSafeExemptions,
+              ...(mergedNoise && mergedNoise.length > 0 ? { episodeNoiseTerms: mergedNoise } : {}),
+              ...(mergedAliases && mergedAliases.length > 0 ? { aliasGroups: mergedAliases } : {}),
             };
           }
         }
@@ -4639,6 +5008,63 @@ export async function runDanmakuCleaningPipeline(
     activePlaybook?.typoPairs || []
   );
   const activePlotSafeExemptions = activePlaybook?.plotSafeExemptions || [];
+  const activeAliasGroups = activePlaybook?.aliasGroups || [];
+  const titleLowerForNoiseGuard = title.toLowerCase();
+  // Safety-sanitize AI-discovered episodeNoiseTerms so they can NEVER match locked entities, plot-safe exemptions, or the show title
+  const activeEpisodeNoiseTerms = (activePlaybook?.episodeNoiseTerms || []).filter((term) => {
+    const tLower = term.toLowerCase();
+    if (Array.from(term).length < 2) return false;
+    if (titleLowerForNoiseGuard.includes(tLower)) return false;
+    if (
+      activePlotSafeExemptions.some(
+        (ex) => ex.toLowerCase().includes(tLower) || tLower.includes(ex.toLowerCase())
+      )
+    ) {
+      return false;
+    }
+    if (
+      lockedEntities.some(
+        (ent) => ent.toLowerCase() === tLower || (ent.length >= 2 && ent.toLowerCase().includes(tLower))
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const effectiveBlockwords = Array.from(
+    new Set([...customBlockwords, ...activeEpisodeNoiseTerms])
+  );
+  if (activePlaybook && activePlaybook.episodeNoiseTerms) {
+    activePlaybook = {
+      ...activePlaybook,
+      episodeNoiseTerms: activeEpisodeNoiseTerms.length > 0 ? activeEpisodeNoiseTerms : undefined,
+    };
+    strategyAnalysis = { ...strategyAnalysis, promptPlaybook: activePlaybook };
+  }
+
+  // Pre-clustering cleanup for AI-discovered per-episode non-plot noise (sponsors, platform gimmicks, off-topic promos)
+  if (activeEpisodeNoiseTerms.length > 0 && cleanUnits.length > 0) {
+    const keptUnits: DedupedUnit[] = [];
+    for (const u of cleanUnits) {
+      const uLower = u.text.toLowerCase();
+      const matchedNoise = activeEpisodeNoiseTerms.find((nt) => uLower.includes(nt.toLowerCase()));
+      if (matchedNoise) {
+        stage1NoiseRemoved += u.weight;
+        s02SpamRemoved += u.weight;
+        pushAuditLog({
+          time: u.time,
+          stage: 'stage1_filter',
+          category: 'spam_noise',
+          originalText: u.text,
+          reason: `本集自动诊断非剧情杂讯词拦截（${matchedNoise}）`,
+        });
+      } else {
+        keptUnits.push(u);
+      }
+    }
+    cleanUnits.length = 0;
+    cleanUnits.push(...keptUnits);
+  }
 
   // ========================================================
   // Stage 2: Sliding Time-Window Clustering
@@ -5170,6 +5596,8 @@ export async function runDanmakuCleaningPipeline(
     Object.assign(gateStats, checkpoint.gateStats);
   }
 
+  let s095AiPreScreenDropped = 0;
+  const aiPreScreenedDroppedIds = new Set<string>();
   let s11AiRawGenerated = 0;
   let s13ReplenishedGroups = 0;
   let s13ReplenishedCount = 0;
@@ -5254,7 +5682,7 @@ export async function runDanmakuCleaningPipeline(
     // Calibrate event ceiling dynamically with both episode duration and target density without flooding LLM with redundant micro-clusters
     const maxEventCeiling = Math.max(
       280,
-      Math.min(540, Math.max(Math.ceil((inferredDuration / 60) * 14), Math.ceil(densityCap / 2.4)))
+      Math.min(720, Math.max(Math.ceil((inferredDuration / 60) * 16), Math.ceil(densityCap / 2.2)))
     );
     const maxAiEvents =
       manualCropPct > 0
@@ -5405,7 +5833,188 @@ export async function runDanmakuCleaningPipeline(
         : cPool;
     selectFromTier(filteredCPool, quotaC);
 
+    // Guaranteed 30-second window coverage: ensure NO 30-second stretch with raw moments is left completely dark
+    const coveredHalfMinSlots = new Set<number>(
+      selectedForAi.map((m) => Math.max(0, Math.floor(m.centerTime / 30)))
+    );
+    const unselectedByHalfMin = new Map<number, ReactionMoment[]>();
+    for (const m of moments) {
+      if (selectedIdSet.has(m.id)) continue;
+      const slot = Math.max(0, Math.floor(m.centerTime / 30));
+      if (coveredHalfMinSlots.has(slot)) continue;
+      const list = unselectedByHalfMin.get(slot) || [];
+      list.push(m);
+      unselectedByHalfMin.set(slot, list);
+    }
+    for (const [slot, slotMoments] of Array.from(unselectedByHalfMin.entries()).sort((a, b) => a[0] - b[0])) {
+      slotMoments.sort((a, b) => scoreMoment(b) - scoreMoment(a));
+      const best = slotMoments[0];
+      if (best && !selectedIdSet.has(best.id)) {
+        selectedForAi.push(best);
+        selectedIdSet.add(best.id);
+        coveredHalfMinSlots.add(slot);
+      }
+    }
+
     selectedForAi.sort((a, b) => a.centerTime - b.centerTime);
+
+    // ---- Stage 3.5: Dedicated AI Semantic Cluster Pre-Screening (Quality-First Gate before Creation) ----
+    const deepQualityEnabled = cleaningConfig.deepAiQualityAudit !== false;
+    if (
+      deepQualityEnabled &&
+      selectedForAi.length > 0 &&
+      !usage.budgetTriggered &&
+      consecutiveErrors < 3
+    ) {
+      const toPreScreen = selectedForAi.filter((m) => !checkpoint.completedMoments[m.id]);
+      if (toPreScreen.length > 0) {
+        const PRESCREEN_BATCH_SIZE = 40;
+        const preChunks: ReactionMoment[][] = [];
+        for (let i = 0; i < toPreScreen.length; i += PRESCREEN_BATCH_SIZE) {
+          preChunks.push(toPreScreen.slice(i, i + PRESCREEN_BATCH_SIZE));
+        }
+        const preContextLines = [
+          `作品：《${title}》 ${episode}`,
+          strategyAnalysis.preciseGenres && strategyAnalysis.preciseGenres.length > 0
+            ? `题材：${strategyAnalysis.preciseGenres.join(' / ')}`
+            : '',
+          verifiedSettingNotes ? `设定：${verifiedSettingNotes}` : '',
+          showBackgroundBrief ? `简介：${showBackgroundBrief}` : '',
+          verifiedEpisodeSynopsis ? `当集剧情：${verifiedEpisodeSynopsis}` : '',
+          activeEpisodeNoiseTerms.length > 0
+            ? `本集已检出场外杂讯词：${activeEpisodeNoiseTerms.join('、')}`
+            : '',
+          lockedEntities.length > 0
+            ? `已知角色/专名参考：${lockedEntities.slice(0, 30).join('、')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        reportProgress(
+          3,
+          '段 3.5 · AI 语义预筛非剧情簇',
+          42,
+          `正在对 ${toPreScreen.length} 个精选观影簇执行独立 AI 语义预筛（${preChunks.length} 批并发，剔除未见过的场外活动/广告/推番杂讯）…`
+        );
+
+        const preDroppedMap = new Map<string, string>();
+        const preWorkers = Math.max(1, Math.min(10, cleaningConfig.concurrency || 10, preChunks.length));
+        let preCursor = 0;
+        let preDone = 0;
+
+        await Promise.all(
+          Array.from({ length: preWorkers }, async () => {
+            while (true) {
+              const idx = preCursor++;
+              if (idx >= preChunks.length || usage.budgetTriggered || consecutiveErrors >= 3) break;
+              checkAbort();
+              const chunk = preChunks[idx];
+              const chunkIdSet = new Set(chunk.map((m) => m.id));
+              const compactClusters = chunk.map((m) => ({
+                id: m.id,
+                t: formatSeconds(m.centerTime),
+                n: m.rawCount,
+                s: Array.from(
+                  new Set(
+                    m.sampleTexts
+                      .map((raw) => stripLikeCountAndNoise(raw).trim())
+                      .filter(Boolean)
+                  )
+                ).slice(0, 3),
+              }));
+              try {
+                const res = await callWithBackoff(
+                  [
+                    { role: 'system', content: CLUSTER_PRESCREEN_SYSTEM_PROMPT },
+                    {
+                      role: 'user',
+                      content: `${preContextLines}\n\n请语义预筛以下 ${compactClusters.length} 个观影簇（仅返回需剔除的 id 与简短原因）：\n${JSON.stringify(compactClusters)}`,
+                    },
+                  ],
+                  0.05,
+                  2048,
+                  auditAiConfig
+                );
+                const parsedPre = extractJsonObject<{ drop?: unknown[] }>(res.content);
+                const KEEP_PRE_RE = /(?:保留|正常|剧情相关|放行|合规)/;
+                const FALSE_CROSS_PRE_RE = /(?:跨剧|串台|不在人物表|非本剧角色)/;
+                const LEGIT_OFF_PRE_RE =
+                  /(?:推番|推荐|安利|广告|预告|插播|引流|赞助|表白|求推|脱离剧情|与剧情无关|非剧情|刷屏|打卡|活动|热度|平台|闲聊)/;
+                if (parsedPre && Array.isArray(parsedPre.drop)) {
+                  for (const item of parsedPre.drop) {
+                    if (!item || typeof item !== 'object') continue;
+                    const rec = item as Record<string, unknown>;
+                    const mId = String(rec.id || '').trim();
+                    const reason = String(rec.r ?? rec.reason ?? 'AI 语义预筛判定非剧情场外杂讯')
+                      .trim()
+                      .slice(0, 50);
+                    if (!mId || !chunkIdSet.has(mId) || KEEP_PRE_RE.test(reason)) continue;
+                    if (FALSE_CROSS_PRE_RE.test(reason) && !LEGIT_OFF_PRE_RE.test(reason)) continue;
+                    preDroppedMap.set(mId, reason);
+                  }
+                }
+              } catch (err) {
+                if ((err as Error).name === 'AbortError') throw err;
+              } finally {
+                preDone++;
+                reportProgress(
+                  3,
+                  '段 3.5 · AI 语义预筛非剧情簇',
+                  42 + Math.min(3, Math.round((preDone / preChunks.length) * 3)),
+                  `已完成 ${preDone}/${preChunks.length} 批 AI 语义预筛（已拦截 ${preDroppedMap.size} 个场外杂讯簇）…`
+                );
+              }
+            }
+          })
+        );
+
+        if (preDroppedMap.size > 0) {
+          const droppedHalfMinSlots: number[] = [];
+          const keptSelected: ReactionMoment[] = [];
+          for (const m of selectedForAi) {
+            const dropReason = preDroppedMap.get(m.id);
+            if (dropReason) {
+              s095AiPreScreenDropped += 1;
+              aiPreScreenedDroppedIds.add(m.id);
+              selectedIdSet.delete(m.id);
+              m.tierReason = `AI 语义预筛拦截：${dropReason}`;
+              droppedHalfMinSlots.push(Math.max(0, Math.floor(m.centerTime / 30)));
+              pushAuditLog({
+                time: m.centerTime,
+                stage: 'stage1_filter',
+                category: 'spam_noise',
+                originalText: m.representativeText,
+                reason: `段 3.5 AI 语义预筛剔除（${dropReason}）`,
+                momentId: m.id,
+              });
+            } else {
+              keptSelected.push(m);
+            }
+          }
+          selectedForAi.length = 0;
+          selectedForAi.push(...keptSelected);
+
+          // Automatic backfill from unselected pool (preferring same 30s slot first so no timeline blackout gap appears)
+          const remainingUnselected = moments
+            .filter((m) => !selectedIdSet.has(m.id) && !aiPreScreenedDroppedIds.has(m.id))
+            .sort((a, b) => scoreMoment(b) - scoreMoment(a));
+          const usedReplacementIds = new Set<string>();
+          for (const slot of droppedHalfMinSlots) {
+            const sameSlot = remainingUnselected.find(
+              (m) => !usedReplacementIds.has(m.id) && Math.max(0, Math.floor(m.centerTime / 30)) === slot
+            );
+            const pick = sameSlot || remainingUnselected.find((m) => !usedReplacementIds.has(m.id));
+            if (pick) {
+              usedReplacementIds.add(pick.id);
+              selectedForAi.push(pick);
+              selectedIdSet.add(pick.id);
+            }
+          }
+          selectedForAi.sort((a, b) => a.centerTime - b.centerTime);
+        }
+      }
+    }
 
     // Density-adaptive per-event caps (with optional user manual overrides & automatic lift guarantee so high density never falls short)
     const manualMaxA =
@@ -5598,9 +6207,11 @@ export async function runDanmakuCleaningPipeline(
             maxLength: maxLenLimit,
             filterPlatformTerms: filterPlatformEnabled,
             filterIptvNonCompliant: filterIptvEnabled,
-            customBlockwords,
+            customBlockwords: effectiveBlockwords,
             preservedMemes,
             plotSafeExemptions: activePlotSafeExemptions,
+            entityTypoPairs: activePlaybook?.typoPairs || [],
+            entityAliasGroups: activeAliasGroups,
           }
         );
         if (verdict.passed) {
@@ -5696,47 +6307,37 @@ export async function runDanmakuCleaningPipeline(
           `正在处理第 ${completedBatches + 1}/${batches.length} 批（共 ${pendingAiMoments.length} 个精选事件）· 累计 ${usage.totalTokens.toLocaleString()} Tokens / ¥${usage.estimatedCostYuan.toFixed(3)}`
         );
 
-        const unifiedInput = JSON.stringify(
-          batch.map((m) => {
-            const capQ = getMaxQ(m);
-            const want = Math.min(capQ, targetCountMap.get(m.id) || 2);
-            const requestCap = Math.min(capQ + 2, Math.ceil(want * 1.35) + 1);
-            const memes = extractClusterMemes(m.sampleTexts, m.lockedEntities);
-            return {
-              id: m.id,
-              time: formatSeconds(m.centerTime),
-              count_needed: Math.max(2, requestCap),
-              allowed_entities: m.lockedEntities,
-              ...(memes.length > 0 ? { keep_memes: memes } : {}),
-              raw_comments: m.sampleTexts.slice(0, 5),
-            };
-          })
-        );
+        const buildUnifiedPayloadFor = (subBatch: ReactionMoment[]) =>
+          JSON.stringify(
+            subBatch.map((m) => {
+              const capQ = getMaxQ(m);
+              const want = Math.min(capQ, targetCountMap.get(m.id) || 2);
+              const requestCap = Math.min(capQ + 2, Math.ceil(want * 1.35) + 1);
+              const memes = extractClusterMemes(m.sampleTexts, m.lockedEntities);
+              return {
+                id: m.id,
+                time: formatSeconds(m.centerTime),
+                count_needed: Math.max(2, requestCap),
+                allowed_entities: m.lockedEntities,
+                ...(memes.length > 0 ? { keep_memes: memes } : {}),
+                raw_comments: m.sampleTexts.slice(0, 5),
+              };
+            })
+          );
 
         const cardMap = new Map<string, EventCard>();
         const generatedRawMap = new Map<string, string[]>();
 
-        try {
-          const unifiedRes = await callWithBackoff(
-            [
-              { role: 'system', content: INTENT_AND_CREATE_SYSTEM_PROMPT },
-              {
-                role: 'user',
-                content: `作品：《${title}》（单条上限 ${maxLenLimit} 字）\n${showGlossaryHint}${showBackgroundHint}${styleDirective}\n请为以下每组弹幕先归纳具体事件卡，再紧扣该事件与原弹幕讨论焦点原创生成 count_needed 条弹幕（彻底换表达，严禁万能套话，严禁脑补原弹幕未提及的服装/题材/集数词）：\n${unifiedInput}`,
-              },
-            ],
-            aiConfig.temperature,
-            6144
-          );
-
-          const parsedRows = extractJsonArray<
-            Partial<EventCard> & { id?: string; comments?: unknown[] }
-          >(unifiedRes.content);
-
+        const ingestUnifiedRows = (
+          subBatch: ReactionMoment[],
+          parsedRows: Array<Partial<EventCard> & { id?: string; comments?: unknown[] }>
+        ): number => {
+          let ingested = 0;
           for (const row of parsedRows) {
             if (!row.id) continue;
-            const m = batch.find((item) => item.id === row.id);
+            const m = subBatch.find((item) => item.id === row.id);
             if (!m) continue;
+            ingested++;
             const fallback = inferRuleEventCard(m.sampleTexts, m.lockedEntities);
             let emotion = VALID_EMOTIONS.includes(row.emotion as EventEmotion)
               ? (row.emotion as EventEmotion)
@@ -5797,8 +6398,53 @@ export async function runDanmakuCleaningPipeline(
               );
             }
           }
+          return ingested;
+        };
+
+        const runUnifiedCall = async (subBatch: ReactionMoment[]): Promise<number> => {
+          const unifiedRes = await callWithBackoff(
+            [
+              { role: 'system', content: INTENT_AND_CREATE_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `作品：《${title}》（单条上限 ${maxLenLimit} 字）\n${showGlossaryHint}${showBackgroundHint}${styleDirective}\n请为以下每组弹幕先归纳具体事件卡，再紧扣该事件与原弹幕讨论焦点原创生成 count_needed 条弹幕（彻底换表达，严禁万能套话，严禁脑补原弹幕未提及的服装/题材/集数词）：\n${buildUnifiedPayloadFor(subBatch)}`,
+              },
+            ],
+            aiConfig.temperature,
+            6144
+          );
+          const parsedRows = extractJsonArray<
+            Partial<EventCard> & { id?: string; comments?: unknown[] }
+          >(unifiedRes.content);
+          return ingestUnifiedRows(subBatch, parsedRows);
+        };
+
+        let ingestedCount = 0;
+        try {
+          ingestedCount = await runUnifiedCall(batch);
         } catch (err) {
           if ((err as Error).name === 'AbortError') throw err;
+        }
+
+        // Resilient half-batch recovery: if a full batch timed out or returned truncated/empty JSON,
+        // split missing moments into two smaller halves and retry once so no 2~3 minute blackout gaps occur
+        if (ingestedCount < Math.ceil(batch.length * 0.5) && !usage.budgetTriggered && consecutiveErrors < 3) {
+          const missingMoments = batch.filter((m) => !cardMap.has(m.id));
+          if (missingMoments.length > 0) {
+            const half = Math.max(1, Math.ceil(missingMoments.length / 2));
+            const recoveryHalves =
+              missingMoments.length >= 4
+                ? [missingMoments.slice(0, half), missingMoments.slice(half)]
+                : [missingMoments];
+            for (const sub of recoveryHalves) {
+              if (sub.length === 0 || usage.budgetTriggered || consecutiveErrors >= 3) break;
+              try {
+                await runUnifiedCall(sub);
+              } catch (err) {
+                if ((err as Error).name === 'AbortError') throw err;
+              }
+            }
+          }
         }
 
         for (const m of batch) {
@@ -5984,13 +6630,14 @@ export async function runDanmakuCleaningPipeline(
       for (const m of pendingAiMoments) {
         const card = m.eventCard!;
         if (!globalBlockedOrDroppedIds.has(m.id)) {
-          if (allowMemeVerbatim) {
+          // Only allow verbatim meme injection when Stage 4 LLM confirmed the moment is plot-relevant and produced valid lines!
+          if (allowMemeVerbatim && m.generated.length > 0) {
             const rawVerbatimMeme = pickVerbatimMeme(m.sampleTexts, {
               minLength: minLenLimit,
               maxLength: maxLenLimit,
               filterPlatformTerms: filterPlatformEnabled,
               filterIptvNonCompliant: filterIptvEnabled,
-              customBlockwords,
+              customBlockwords: effectiveBlockwords,
               lockedEntities: m.lockedEntities,
             });
             const verbatimMeme = rawVerbatimMeme ? canonicalFixEntityText(rawVerbatimMeme) : null;
@@ -6029,7 +6676,7 @@ export async function runDanmakuCleaningPipeline(
               !AI_SLOP_PATTERNS.some((re) => re.test(safeOrig)) &&
               !(filterIptvEnabled && IPTV_NONCOMPLIANT_PATTERNS.some((r) => r.re.test(safeOrig))) &&
               !(filterPlatformEnabled && PLATFORM_TERM_PATTERNS.some((r) => r.re.test(safeOrig))) &&
-              !customBlockwords.some((bw) => safeOrig.toLowerCase().includes(bw.toLowerCase()));
+              !effectiveBlockwords.some((bw) => safeOrig.toLowerCase().includes(bw.toLowerCase()));
             if (origClean) {
               m.generated.push({
                 id: `${m.id}-orig-0`,
@@ -6059,22 +6706,29 @@ export async function runDanmakuCleaningPipeline(
       saveCheckpoint(checkpoint);
     }
 
-    // ---- 4.4 Density-Gap AI Replenishment Pass (ensures post-dedup & post-audit output reliably hits targetPerMinute) ----
-    const countEffectiveGenerated = (): { total: number; byMinute: Map<number, number> } => {
+    // ---- 4.4 Density-Gap AI Replenishment Pass (ensures post-dedup & post-audit output reliably hits targetPerMinute with zero 30s voids) ----
+    const countEffectiveGenerated = (): {
+      total: number;
+      byMinute: Map<number, number>;
+      byHalfMinute: Map<number, number>;
+    } => {
       const seenNorm = new Set<string>();
       const byMinute = new Map<number, number>();
+      const byHalfMinute = new Map<number, number>();
       let total = 0;
       for (const m of moments) {
         const minIdx = Math.max(0, Math.floor(m.centerTime / 60));
+        const halfIdx = Math.max(0, Math.floor(m.centerTime / 30));
         for (const g of m.generated) {
           const norm = normalizeForComparison(g.text);
           if (!norm || seenNorm.has(norm)) continue;
           seenNorm.add(norm);
           total += 1;
           byMinute.set(minIdx, (byMinute.get(minIdx) || 0) + 1);
+          byHalfMinute.set(halfIdx, (byHalfMinute.get(halfIdx) || 0) + 1);
         }
       }
-      return { total, byMinute };
+      return { total, byMinute, byHalfMinute };
     };
     const countCurrentGenerated = () => countEffectiveGenerated().total;
 
@@ -6084,7 +6738,8 @@ export async function runDanmakuCleaningPipeline(
         : Math.ceil(effectiveTopUpCap * 1.03);
 
     for (let topUpRound = 1; topUpRound <= 2; topUpRound++) {
-      const { total: currentTotal, byMinute: curByMinute } = countEffectiveGenerated();
+      const { total: currentTotal, byMinute: curByMinute, byHalfMinute: curByHalfMinute } =
+        countEffectiveGenerated();
       const deficit = topUpGoal - currentTotal;
       if (
         deficit <= Math.max(2, Math.floor(effectiveTopUpCap * 0.015)) ||
@@ -6102,16 +6757,21 @@ export async function runDanmakuCleaningPipeline(
         `当前去重有效产出 ${currentTotal}/${densityCap} 条（目标含终审冗余 ${topUpGoal} 条，差 ${deficit} 条），启动第 ${topUpRound} 轮低谷优先 AI 补足…`
       );
 
-      // Score boost for moments sitting in sparse minutes (< 85% of targetPerMinute) so timeline density stays smooth
+      // Score boost for moments sitting in sparse minutes OR empty 30-second half-minutes so timeline density stays smooth with no blackout gaps
       const minuteNeedBoost = (m: ReactionMoment): number => {
         const minIdx = Math.max(0, Math.floor(m.centerTime / 60));
+        const halfIdx = Math.max(0, Math.floor(m.centerTime / 30));
         const curMinCnt = curByMinute.get(minIdx) || 0;
+        const curHalfCnt = curByHalfMinute.get(halfIdx) || 0;
         const gapRatio = (effectiveTargetPerMinute - curMinCnt) / Math.max(1, effectiveTargetPerMinute);
-        return gapRatio > 0 ? gapRatio * 8.0 : gapRatio * 2.5;
+        const halfVoidBonus = curHalfCnt === 0 ? 12.0 : curHalfCnt <= 2 ? 4.5 : 0;
+        return (gapRatio > 0 ? gapRatio * 8.0 : gapRatio * 2.5) + halfVoidBonus;
       };
 
-      // Prefer unselected moments interleaved across B / A / C with sparse-minute priority
-      const rawUnselected = moments.filter((m) => !selectedIdSet.has(m.id) && m.generated.length === 0);
+      // Prefer unselected moments interleaved across B / A / C with sparse-minute priority (never resurrect Stage 3.5 dropped noise!)
+      const rawUnselected = moments.filter(
+        (m) => !selectedIdSet.has(m.id) && !aiPreScreenedDroppedIds.has(m.id) && m.generated.length === 0
+      );
       const unselB = rawUnselected
         .filter((m) => m.tier === 'B')
         .sort((a, b) => (scoreWithinTier(b) + minuteNeedBoost(b)) - (scoreWithinTier(a) + minuteNeedBoost(a)));
@@ -6238,13 +6898,13 @@ export async function runDanmakuCleaningPipeline(
                   `topup${topUpRound}`,
                   capNow
                 );
-                if (allowMemeVerbatim) {
+                if (allowMemeVerbatim && m.generated.length > 0) {
                   const rawVerbatimMeme = pickVerbatimMeme(m.sampleTexts, {
                     minLength: minLenLimit,
                     maxLength: maxLenLimit,
                     filterPlatformTerms: filterPlatformEnabled,
                     filterIptvNonCompliant: filterIptvEnabled,
-                    customBlockwords,
+                    customBlockwords: effectiveBlockwords,
                     lockedEntities: m.lockedEntities,
                   });
                   const verbatimMeme = rawVerbatimMeme ? canonicalFixEntityText(rawVerbatimMeme) : null;
@@ -6656,6 +7316,9 @@ export async function runDanmakuCleaningPipeline(
   let s135LlmAuditChecked = 0;
   let s135LlmAuditRemoved = 0;
   let s135LlmAuditFixed = 0;
+  let s136EditorialPolished = 0;
+  let s136EditorialDeduped = 0;
+  const deepQualityMode = cleaningConfig.deepAiQualityAudit !== false;
 
   if (finalLlmAuditEnabled && combined.length > 0) {
     const highFreqCastTerms = Array.from(
@@ -6711,10 +7374,12 @@ export async function runDanmakuCleaningPipeline(
 
     const runAuditOverList = async (
       targetItems: CleanedCommentRecord[],
-      progressPrefix: string
+      progressPrefix: string,
+      passMode: 'compliance' | 'editorial' = 'compliance'
     ): Promise<CleanedCommentRecord[]> => {
       if (targetItems.length === 0) return [];
-      const AUDIT_BATCH_SIZE = 60;
+      const isEditorialPass = passMode === 'editorial';
+      const AUDIT_BATCH_SIZE = isEditorialPass ? 40 : deepQualityMode ? 35 : 60;
       const batches: Array<{ startIdx: number; items: CleanedCommentRecord[] }> = [];
       for (let i = 0; i < targetItems.length; i += AUDIT_BATCH_SIZE) {
         batches.push({
@@ -6746,18 +7411,27 @@ export async function runDanmakuCleaningPipeline(
             m: rec.text,
           };
         });
-        s135LlmAuditChecked += batchObj.items.length;
+        if (!isEditorialPass) {
+          s135LlmAuditChecked += batchObj.items.length;
+        }
 
         try {
           const res = await callWithBackoff(
             [
-              { role: 'system', content: FINAL_LLM_AUDIT_SYSTEM_PROMPT },
+              {
+                role: 'system',
+                content: isEditorialPass
+                  ? FINAL_EDITORIAL_POLISH_SYSTEM_PROMPT
+                  : FINAL_LLM_AUDIT_SYSTEM_PROMPT,
+              },
               {
                 role: 'user',
-                content: `${auditContextLines}\n\n请终审以下 ${compactList.length} 条拟上屏弹幕（仅返回需要 remove 剔除或 fix 纠错/去AI腔的索引 i）：\n${JSON.stringify(compactList)}`,
+                content: isEditorialPass
+                  ? `${auditContextLines}\n\n请对以下 ${compactList.length} 条连续时间轴成片弹幕执行二轮「去AI腔精修 + 邻近同质套话去重 + 漏网兜底」（仅返回需 remove 或 fix 的索引 i）：\n${JSON.stringify(compactList)}`
+                  : `${auditContextLines}\n\n请终审以下 ${compactList.length} 条拟上屏弹幕（仅返回需要 remove 剔除或 fix 纠错/去AI腔的索引 i）：\n${JSON.stringify(compactList)}`,
               },
             ],
-            0.1,
+            isEditorialPass ? 0.25 : deepQualityMode ? 0.05 : 0.1,
             3072,
             auditAiConfig
           );
@@ -6767,7 +7441,10 @@ export async function runDanmakuCleaningPipeline(
 
           for (const rem of decision.remove) {
             if (rem.i >= minValidIdx && rem.i <= maxValidIdx) {
-              removeSet.set(rem.i, rem.r || '大模型终审判定不合规或与剧情无关');
+              removeSet.set(
+                rem.i,
+                rem.r || (isEditorialPass ? '二轮精审判定邻近重复或脱离剧情' : '大模型终审判定不合规或与剧情无关')
+              );
             }
           }
           for (const fx of decision.fix) {
@@ -6780,7 +7457,11 @@ export async function runDanmakuCleaningPipeline(
               !pre.hasVulgarEmoji &&
               cleanFixed &&
               cleanFixed !== orig &&
-              isSafeFinalAuditFix(orig, cleanFixed, fx.r || '') &&
+              isSafeFinalAuditFix(orig, cleanFixed, fx.r || '', {
+                canonicalEntities: lockedEntities,
+                typoPairs: activePlaybook?.typoPairs || [],
+                allowEditorialPolish: isEditorialPass,
+              }) &&
               charLen >= minLenAudit &&
               charLen <= maxLenAudit &&
               !hasExtremeRepetitionOrTruncation(cleanFixed) &&
@@ -6840,12 +7521,13 @@ export async function runDanmakuCleaningPipeline(
         const removeReason = removeSet.get(idx);
         if (removeReason) {
           s135LlmAuditRemoved += 1;
+          if (isEditorialPass) s136EditorialDeduped += 1;
           pushAuditLog({
             time: rec.time,
             stage: 'stage5_llm_audit',
             category: 'llm_audit_removed',
             originalText: rec.text,
-            reason: `大模型终审剔除：${removeReason}`,
+            reason: isEditorialPass ? `终审二轮精审剔除：${removeReason}` : `大模型终审剔除：${removeReason}`,
             momentId: rec.momentId,
           });
           continue;
@@ -6861,13 +7543,14 @@ export async function runDanmakuCleaningPipeline(
           }
           usedNorms.add(fixedNorm);
           s135LlmAuditFixed += 1;
+          if (isEditorialPass) s136EditorialPolished += 1;
           pushAuditLog({
             time: rec.time,
             stage: 'stage5_llm_audit',
             category: 'llm_audit_fixed',
             originalText: rec.text,
             cleanedText: fixEntry.text,
-            reason: `大模型终审纠错：${fixEntry.reason}`,
+            reason: isEditorialPass ? `终审二轮质感精修：${fixEntry.reason}` : `大模型终审纠错：${fixEntry.reason}`,
             momentId: rec.momentId,
           });
           survived.push({ ...rec, text: fixEntry.text });
@@ -6978,10 +7661,15 @@ export async function runDanmakuCleaningPipeline(
         const postCandidates: CleanedCommentRecord[] = [];
         const postWorkers = Math.max(1, Math.min(12, Math.max(8, cleaningConfig.concurrency || 10), postChunks.length));
         let postCursor = 0;
-        const postCustomBw = (cleaningConfig.customBlockwordsText || '')
-          .split(/[,，、;\n\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const postCustomBw = Array.from(
+          new Set([
+            ...(cleaningConfig.customBlockwordsText || '')
+              .split(/[,，、;\n\s]+/)
+              .map((s) => s.trim())
+              .filter(Boolean),
+            ...activeEpisodeNoiseTerms,
+          ])
+        );
 
         await Promise.all(
           Array.from({ length: postWorkers }, async () => {
@@ -7043,6 +7731,9 @@ export async function runDanmakuCleaningPipeline(
                         filterIptvNonCompliant: filterIptvEnabled,
                         customBlockwords: postCustomBw,
                         preservedMemes: extractClusterMemes(m.sampleTexts, m.lockedEntities),
+                        plotSafeExemptions: activePlotSafeExemptions,
+                        entityTypoPairs: activePlaybook?.typoPairs || [],
+                        entityAliasGroups: activeAliasGroups,
                       }
                     );
                     if (verdict.passed) {
@@ -7091,6 +7782,22 @@ export async function runDanmakuCleaningPipeline(
           combined.sort((a, b) => a.time - b.time);
         }
       }
+    }
+
+    // Pass 14B: Independent Editorial Polish, De-AI-ification & Local Repetition Audit (when Deep AI Quality Audit is enabled)
+    if (
+      deepQualityMode &&
+      combined.length > 0 &&
+      !usage.budgetTriggered &&
+      consecutiveErrors < 3
+    ) {
+      reportProgress(
+        5,
+        '段 4.6 · 二轮 AI 口感精修与邻近去重',
+        97,
+        `正在对通过一轮合规终审的 ${combined.length} 条弹幕执行独立二轮精修（去 AI 腔、去邻近同质套话）…`
+      );
+      combined = await runAuditOverList(combined, '二轮精修', 'editorial');
     }
 
     // Trim back down to exact densityCap with minute-aware smoothing if buffer remained above cap after Final LLM Audit
@@ -7203,6 +7910,7 @@ export async function runDanmakuCleaningPipeline(
     s07SemanticGroups,
     s08TimeMoments,
     s09MergedEvents,
+    s095AiPreScreenDropped,
     s10IntentEvents: moments.filter((m) => Boolean(m.eventCard)).length,
     s11AiRawGenerated: s11AiRawGenerated || sourceBreakdown.ai + sourceBreakdown.template,
     s12MachinePassed: gateStats.passed,
@@ -7212,6 +7920,8 @@ export async function runDanmakuCleaningPipeline(
     s135LlmAuditChecked,
     s135LlmAuditRemoved,
     s135LlmAuditFixed,
+    s136EditorialPolished,
+    s136EditorialDeduped,
     s14FinalOnScreen: outputItems.length,
   };
 

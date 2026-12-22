@@ -98,19 +98,27 @@ export const MediaDossierWorkbench: React.FC<MediaDossierWorkbenchProps> = ({
   const [showAllGenrePool, setShowAllGenrePool] = useState(false);
   const [newTypoInput, setNewTypoInput] = useState('');
   const [newExemptionInput, setNewExemptionInput] = useState('');
+  const [newNoiseTermInput, setNewNoiseTermInput] = useState('');
+  const [newAliasGroupInput, setNewAliasGroupInput] = useState('');
 
   const playbook: EpisodePromptPlaybook = dossier.promptPlaybook || {
     toneGuidance: '',
     typoPairs: [],
     plotSafeExemptions: [],
     memeAndCrossoverNotes: '',
+    episodeNoiseTerms: [],
+    aliasGroups: [],
   };
+  const playbookNoiseTerms = playbook.episodeNoiseTerms || [];
+  const playbookAliasGroups = playbook.aliasGroups || [];
 
   const hasPlaybookContent = Boolean(
     playbook.toneGuidance.trim() ||
       playbook.memeAndCrossoverNotes.trim() ||
       playbook.typoPairs.length > 0 ||
-      playbook.plotSafeExemptions.length > 0
+      playbook.plotSafeExemptions.length > 0 ||
+      playbookNoiseTerms.length > 0 ||
+      playbookAliasGroups.length > 0
   );
 
   const updatePlaybook = (updater: (prev: EpisodePromptPlaybook) => EpisodePromptPlaybook) => {
@@ -120,13 +128,19 @@ export const MediaDossierWorkbench: React.FC<MediaDossierWorkbenchProps> = ({
         typoPairs: [],
         plotSafeExemptions: [],
         memeAndCrossoverNotes: '',
+        episodeNoiseTerms: [],
+        aliasGroups: [],
       };
       const next = updater(current);
+      const nextNoise = next.episodeNoiseTerms || [];
+      const nextAliases = next.aliasGroups || [];
       const isEmpty =
         !next.toneGuidance.trim() &&
         !next.memeAndCrossoverNotes.trim() &&
         next.typoPairs.length === 0 &&
-        next.plotSafeExemptions.length === 0;
+        next.plotSafeExemptions.length === 0 &&
+        nextNoise.length === 0 &&
+        nextAliases.length === 0;
       return {
         ...prev,
         userModified: true,
@@ -187,6 +201,53 @@ export const MediaDossierWorkbench: React.FC<MediaDossierWorkbenchProps> = ({
       ...prev,
       plotSafeExemptions: prev.plotSafeExemptions.filter((t) => t !== term),
     }));
+  };
+
+  const handleAddNoiseTerms = (raw: string) => {
+    const tokens = splitListInput(raw).filter((t) => Array.from(t).length >= 2 && Array.from(t).length <= 16);
+    if (tokens.length === 0) return;
+    updatePlaybook((prev) => ({
+      ...prev,
+      episodeNoiseTerms: Array.from(new Set([...(prev.episodeNoiseTerms || []), ...tokens])).slice(0, 12),
+    }));
+    setNewNoiseTermInput('');
+  };
+
+  const handleRemoveNoiseTerm = (term: string) => {
+    updatePlaybook((prev) => {
+      const next = (prev.episodeNoiseTerms || []).filter((t) => t !== term);
+      return {
+        ...prev,
+        episodeNoiseTerms: next.length > 0 ? next : undefined,
+      };
+    });
+  };
+
+  const handleAddAliasGroup = (raw: string) => {
+    const members = Array.from(
+      new Set(
+        raw
+          .split(/[=＝/／,，、]+/)
+          .map((s) => s.trim())
+          .filter((s) => Array.from(s).length >= 2 && Array.from(s).length <= 14)
+      )
+    ).slice(0, 6);
+    if (members.length < 2) return;
+    updatePlaybook((prev) => ({
+      ...prev,
+      aliasGroups: [...(prev.aliasGroups || []), members].slice(0, 12),
+    }));
+    setNewAliasGroupInput('');
+  };
+
+  const handleRemoveAliasGroup = (idx: number) => {
+    updatePlaybook((prev) => {
+      const next = (prev.aliasGroups || []).filter((_, i) => i !== idx);
+      return {
+        ...prev,
+        aliasGroups: next.length > 0 ? next : undefined,
+      };
+    });
   };
 
   // Keep search input synced when a brand-new media query arrives from import
@@ -1046,6 +1107,108 @@ export const MediaDossierWorkbench: React.FC<MediaDossierWorkbenchProps> = ({
                   type="button"
                   disabled={running || !newExemptionInput.trim()}
                   onClick={() => handleAddExemptions(newExemptionInput)}
+                  className="h-7 px-2.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3 h-3" />
+                  添加
+                </button>
+              </div>
+            </div>
+
+            {/* Per-Episode Auto-Discovered Non-Plot Noise Terms */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                本集自适应非剧情杂讯词（{playbookNoiseTerms.length} 个，仅对本集生效）
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 min-h-[28px]">
+                {playbookNoiseTerms.length === 0 ? (
+                  <span className="text-[11px] text-slate-400">AI 分析本集高频重复弹幕时会自动诊断赞助/活动/推番杂讯</span>
+                ) : (
+                  playbookNoiseTerms.map((term) => (
+                    <button
+                      key={term}
+                      type="button"
+                      disabled={running}
+                      onClick={() => handleRemoveNoiseTerm(term)}
+                      title={`点击移除「${term}」`}
+                      className="h-6 px-2 text-[11px] font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60 dark:hover:text-red-300 border border-amber-200 dark:border-amber-800/70 rounded inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{term}</span>
+                      <X className="w-2.5 h-2.5 opacity-60" />
+                    </button>
+                  ))
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  disabled={running}
+                  value={newNoiseTermInput}
+                  onChange={(e) => setNewNoiseTermInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddNoiseTerms(newNoiseTermInput);
+                    }
+                  }}
+                  placeholder="输入本集特有的赞助/活动/无关刷屏词（回车添加）"
+                  className="flex-1 h-7 px-2 text-[11px] bg-slate-50/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  disabled={running || !newNoiseTermInput.trim()}
+                  onClick={() => handleAddNoiseTerms(newNoiseTermInput)}
+                  className="h-7 px-2.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3 h-3" />
+                  添加
+                </button>
+              </div>
+            </div>
+
+            {/* Per-Show Character / Entity Alias Groups */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                角色 / 译名等价别名组（{playbookAliasGroups.length} 组，避免同角异名误判）
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 min-h-[28px]">
+                {playbookAliasGroups.length === 0 ? (
+                  <span className="text-[11px] text-slate-400">暂无等价别名组</span>
+                ) : (
+                  playbookAliasGroups.map((grp, idx) => (
+                    <button
+                      key={`${grp.join('=')}-${idx}`}
+                      type="button"
+                      disabled={running}
+                      onClick={() => handleRemoveAliasGroup(idx)}
+                      title={`点击移除别名组「${grp.join(' = ')}」`}
+                      className="h-6 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800/90 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60 dark:hover:text-red-300 border border-slate-200 dark:border-slate-700 rounded inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{grp.join(' = ')}</span>
+                      <X className="w-2.5 h-2.5 opacity-60" />
+                    </button>
+                  ))
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  disabled={running}
+                  value={newAliasGroupInput}
+                  onChange={(e) => setNewAliasGroupInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddAliasGroup(newAliasGroupInput);
+                    }
+                  }}
+                  placeholder="格式：规范名=简称=别名（如 赵无极=赵老师=老赵，回车添加）"
+                  className="flex-1 h-7 px-2 text-[11px] bg-slate-50/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  disabled={running || !newAliasGroupInput.trim()}
+                  onClick={() => handleAddAliasGroup(newAliasGroupInput)}
                   className="h-7 px-2.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                 >
                   <Plus className="w-3 h-3" />

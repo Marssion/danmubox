@@ -188,6 +188,20 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
             )}</div>`
           : ''
       }
+      ${
+        pb.episodeNoiseTerms && pb.episodeNoiseTerms.length > 0
+          ? `<div style="margin-top:5px;font-size:12px;color:#1e293b;"><b>本集自动诊断非剧情杂讯词（仅对本集生效）：</b>${escHtml(
+              pb.episodeNoiseTerms.join('、')
+            )}</div>`
+          : ''
+      }
+      ${
+        pb.aliasGroups && pb.aliasGroups.length > 0
+          ? `<div style="margin-top:5px;font-size:12px;color:#1e293b;"><b>角色 / 译名等价别名组：</b>${escHtml(
+              pb.aliasGroups.map((g) => g.join('=')).join('；')
+            )}</div>`
+          : ''
+      }
     </div>`
     : '';
   const dossierHtml =
@@ -471,7 +485,7 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
           <div class="step-card tint-blue"><div class="step-title"><span class="step-num">06</span>语义编码</div><div class="step-metric mono">${s.s06EncodedCount} 单元 (${report.usage.clusteringMethod.toUpperCase()})</div></div>
           <div class="step-card tint-blue"><div class="step-title"><span class="step-num">07</span>语义聚类</div><div class="step-metric mono">归成 ${s.s07SemanticGroups} 组</div></div>
           <div class="step-card tint-blue"><div class="step-title"><span class="step-num">08</span>按时间聚类</div><div class="step-metric mono">→ ${s.s08TimeMoments} 个瞬间</div></div>
-          <div class="step-card tint-blue"><div class="step-title"><span class="step-num">09</span>合并重复</div><div class="step-metric mono">→ ${s.s09MergedEvents} 个事件</div></div>
+          <div class="step-card tint-blue"><div class="step-title"><span class="step-num">09</span>合并重复</div><div class="step-metric mono">→ ${s.s09MergedEvents} 个事件${(s.s095AiPreScreenDropped ?? 0) > 0 ? ` · AI语义预筛 -${s.s095AiPreScreenDropped}` : ''}</div></div>
         </div>
       </div>
       <div class="step-row">
@@ -486,7 +500,7 @@ export function generateCleaningAuditHtml(report: CleaningRunReport): string {
         <div class="row-cards cols-4">
           <div class="step-card tint-green"><div class="step-title"><span class="step-num">12</span>机器检查</div><div class="step-metric mono">通过 ${s.s12MachinePassed} 条 · 退回 ${s.s12MachineRejected} 条</div></div>
           <div class="step-card tint-green"><div class="step-title"><span class="step-num">13</span>数量补足</div><div class="step-metric mono">为 ${s.s13ReplenishedGroups} 组补足 ${s.s13ReplenishedCount} 条</div></div>
-          <div class="step-card tint-green"><div class="step-title"><span class="step-num">14</span>大模型终审</div><div class="step-metric mono">${(s.s135LlmAuditChecked ?? 0) > 0 ? `复核 ${s.s135LlmAuditChecked} · 剔除 ${s.s135LlmAuditRemoved ?? 0} · 纠错 ${s.s135LlmAuditFixed ?? 0}` : '未启用 / 离线跳过'}</div></div>
+          <div class="step-card tint-green"><div class="step-title"><span class="step-num">14</span>大模型终审</div><div class="step-metric mono">${(s.s135LlmAuditChecked ?? 0) > 0 ? `复核 ${s.s135LlmAuditChecked} · 剔除 ${s.s135LlmAuditRemoved ?? 0} · 纠错 ${s.s135LlmAuditFixed ?? 0}${(s.s136EditorialPolished ?? 0) > 0 || (s.s136EditorialDeduped ?? 0) > 0 ? `（二轮精修 ${s.s136EditorialPolished ?? 0} / 去重 ${s.s136EditorialDeduped ?? 0}）` : ''}` : '未启用 / 离线跳过'}</div></div>
           <div class="step-card tint-green"><div class="step-title"><span class="step-num">15</span>排入时间轴</div><div class="step-metric mono">${s.s14FinalOnScreen} 条上屏（${report.actualPerMinute} 条/分）</div></div>
         </div>
       </div>

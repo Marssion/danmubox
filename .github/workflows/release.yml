@@ -1,0 +1,268 @@
+name: Build & Publish Release (Mac / Win / Offline HTML)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 v1.0.0；留空则自动使用日期版本号）"
+        required: false
+        default: ""
+        type: string
+      build_mac:
+        description: "构建 macOS 版本（Apple Silicon + Intel）"
+        required: false
+        default: true
+        type: boolean
+      build_win:
+        description: "构建 Windows 版本（安装版 + 便携版）"
+        required: false
+        default: true
+        type: boolean
+      build_offline_html:
+        description: "构建单文件离线 HTML 版本"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "标记为预发布版（Pre-release）"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "自定义更新日志（可选）"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      semver: ${{ steps.meta.outputs.semver }}
+      build_mac: ${{ steps.meta.outputs.build_mac }}
+      build_win: ${{ steps.meta.outputs.build_win }}
+      build_offline_html: ${{ steps.meta.outputs.build_offline_html }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve version & build switches
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            BUILD_MAC="true"
+            BUILD_WIN="true"
+            BUILD_OFFLINE="true"
+            PRERELEASE="false"
+          else
+            RAW_VER="${{ inputs.version }}"
+            if [ -z "$RAW_VER" ]; then
+              TAG="v1.0.$(date -u +%Y%m%d%H%M)"
+            elif [[ "$RAW_VER" == v* ]]; then
+              TAG="$RAW_VER"
+            else
+              TAG="v$RAW_VER"
+            fi
+            BUILD_MAC="${{ inputs.build_mac }}"
+            BUILD_WIN="${{ inputs.build_win }}"
+            BUILD_OFFLINE="${{ inputs.build_offline_html }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          fi
+
+          SEMVER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "build_mac=${BUILD_MAC}" >> "$GITHUB_OUTPUT"
+          echo "build_win=${BUILD_WIN}" >> "$GITHUB_OUTPUT"
+          echo "build_offline_html=${BUILD_OFFLINE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Prepared release tag=${TAG} (semver=${SEMVER})"
+
+  build-offline-html:
+    name: Build Offline HTML
+    needs: prepare
+    if: needs.prepare.outputs.build_offline_html == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build single-file offline HTML
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.semver }}
+        run: |
+          npm run build:offline
+          cd release-offline
+          zip -9 "DanmuBox-${{ needs.prepare.outputs.semver }}-offline-html.zip" "DanmuBox-${{ needs.prepare.outputs.semver }}-offline.html"
+
+      - name: Upload Offline HTML artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-offline-html
+          path: |
+            release-offline/DanmuBox-${{ needs.prepare.outputs.semver }}-offline.html
+            release-offline/DanmuBox-${{ needs.prepare.outputs.semver }}-offline-html.zip
+          if-no-files-found: error
+
+  build-mac:
+    name: Build macOS (arm64 + x64)
+    needs: prepare
+    if: needs.prepare.outputs.build_mac == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sync package version
+        run: npm version "${{ needs.prepare.outputs.semver }}" --no-git-tag-version --allow-same-version
+
+      - name: Install dependencies & Electron packager
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund electron@35 electron-builder@26
+
+      - name: Build macOS DMG & ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:mac
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-mac
+          path: |
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+
+  build-win:
+    name: Build Windows (x64 Setup + Portable)
+    needs: prepare
+    if: needs.prepare.outputs.build_win == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sync package version
+        shell: bash
+        run: npm version "${{ needs.prepare.outputs.semver }}" --no-git-tag-version --allow-same-version
+
+      - name: Install dependencies & Electron packager
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund electron@35 electron-builder@26
+
+      - name: Build Windows Installer & Portable EXE
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:win
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-win
+          path: |
+            release/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-offline-html, build-mac, build-win]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-offline-html.result == 'success' || needs.build-offline-html.result == 'skipped') &&
+      (needs.build-mac.result == 'success' || needs.build-mac.result == 'skipped') &&
+      (needs.build-win.result == 'success' || needs.build-win.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums & release notes
+        shell: bash
+        env:
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+          cat << 'EOF' > ../RELEASE_NOTES.md
+          ## DanmuBox ${{ needs.prepare.outputs.tag }}
+
+          ### 下载说明
+          - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `*-mac-arm64.dmg`（或 `.zip`）
+          - **macOS (Intel 芯片)**：下载 `*-mac-x64.dmg`（或 `.zip`）
+          - **Windows 安装版**：下载 `*-win-x64-Setup.exe`
+          - **Windows 绿色便携版**：下载 `*-win-x64-Portable.exe`（免安装双击运行）
+          - **单文件离线 HTML**：下载 `*-offline.html`（直接拖入浏览器本地打开，无需安装）
+
+          > **macOS 首次打开提示「已损坏」或「无法验证开发者」解决方法**：
+          > 将应用拖入「应用程序」后，在终端执行：
+          > ```bash
+          > xattr -cr /Applications/DanmuBox.app
+          > ```
+          EOF
+
+          if [ -n "$CUSTOM_NOTES" ]; then
+            {
+              echo ""
+              echo "### 更新内容"
+              echo "$CUSTOM_NOTES"
+            } >> ../RELEASE_NOTES.md
+          fi
+
+      # Closed-source public release mode:
+      # Configure Repository Variable `PUBLIC_RELEASE_REPO` (e.g. `yourname/DanmuBox-Release`)
+      # and Repository Secret `RELEASE_REPO_TOKEN` (Fine-grained PAT with Contents: Read & Write on the public release repo).
+      # If not set, falls back cleanly to releasing in the current repository.
+      - name: Publish to Public Release Repo (Closed-Source Mode)
+        if: vars.PUBLIC_RELEASE_REPO != '' && secrets.RELEASE_REPO_TOKEN != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ vars.PUBLIC_RELEASE_REPO }}
+          token: ${{ secrets.RELEASE_REPO_TOKEN }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "DanmuBox ${{ needs.prepare.outputs.tag }}"
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease != 'true' && 'true' || 'false' }}
+          files: release-assets/*
+
+      - name: Publish to Current Repo (Default Mode)
+        if: vars.PUBLIC_RELEASE_REPO == '' || secrets.RELEASE_REPO_TOKEN == ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "DanmuBox ${{ needs.prepare.outputs.tag }}"
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease != 'true' && 'true' || 'false' }}
+          files: release-assets/*

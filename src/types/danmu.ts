@@ -124,6 +124,7 @@ export interface CleaningConfig {
   enforceIptv3TrackSpacing: boolean; // Spread timestamps to match IPTV top 3 tracks
   enableFeedbackRewrite: boolean; // Gate 1/2/3 pitfall-list rewrite loop
   enableFinalLlmAudit?: boolean; // Default true: final LLM compliance & quality audit pass before timeline output
+  deepAiQualityAudit?: boolean; // Default true: Stage 3.5 AI semantic cluster pre-screening + Stage 14 dual-pass audit (compliance + editorial polish)
   autoDraftEpisodeDossier?: boolean; // Default true: auto-run AI episode synopsis/keywords/genre extraction on import
   customGenreTags?: string[]; // Persisted custom & AI-discovered precise genre tags
   customEntitiesText: string; // Optional manual character/item whitelist additions
@@ -157,6 +158,10 @@ export interface AppSettings {
   sourcePriority: SourcePriorityItem[];
   sourcePriorityMode: SourcePriorityMode;
   batchConcurrency: number;
+  batchDownloadParallel: boolean;
+  batchDownloadConcurrency: number;
+  batchCleanParallel: boolean;
+  batchCleanConcurrency: number;
   theme: 'light' | 'dark';
   assConfig: AssExportConfig;
   iptvConfig: IptvExportConfig;
@@ -247,6 +252,44 @@ export interface ParsedDanmuItem {
   text: string;
 }
 
+export type DurationMatchStatus = 'unknown' | 'ok' | 'diff' | 'version_mismatch';
+
+export interface TimelineAlignSegment {
+  id: string;
+  type: 'cut' | 'insert';
+  /** Start time in original net-broadcast timeline (seconds) */
+  startSec: number;
+  /** End time in original net-broadcast timeline (seconds); for insert, endSec - startSec is the inserted duration */
+  endSec: number;
+  note?: string;
+}
+
+export interface TimelineAlignConfig {
+  enabled: boolean;
+  /** IPTV baseline runtime (seconds) */
+  iptvDurationSec?: number;
+  /** Global head offset in seconds (+ shifts later, - shifts earlier) */
+  headOffsetSec: number;
+  /** Automatically trim comments past iptvDurationSec after alignment */
+  tailTrimToIptv: boolean;
+  /** Mid-episode cut or insert segments specified in original net-broadcast timeline */
+  segments: TimelineAlignSegment[];
+}
+
+export interface TimelineAlignSummary {
+  inputCount: number;
+  outputCount: number;
+  droppedHead: number;
+  droppedCut: number;
+  droppedTail: number;
+  headOffsetSec: number;
+  segmentCount: number;
+  maxAlignedTime: number;
+  effectiveDurationSec: number;
+  iptvDurationSec?: number;
+  netDurationSec?: number;
+}
+
 export interface DanmuInspectionPayload {
   title: string;
   subtitle?: string;
@@ -255,6 +298,12 @@ export interface DanmuInspectionPayload {
   commentId?: number;
   keyword?: string;
   videoDuration?: number;
+  /** IPTV baseline runtime (seconds) from Excel manifest or manual entry */
+  iptvDurationSec?: number;
+  /** Optional pre-cleaning timeline alignment config */
+  alignConfig?: TimelineAlignConfig;
+  /** Summary of applied pre-cleaning timeline alignment */
+  alignSummary?: TimelineAlignSummary;
   rawText: string;
   rawFormat: DanmuFormatId;
   items: ParsedDanmuItem[];
@@ -310,6 +359,14 @@ export interface BatchCandidateAnime {
 export interface BatchEpisodeItem extends EpisodeItem {
   /** IPTV media asset code bound to this episode (populated from Excel manifest) */
   mediaCode?: string;
+  /** IPTV baseline duration in seconds (from Excel manifest or manual input) */
+  iptvDurationSec?: number;
+  /** Net-broadcast duration in seconds (from API videoDuration or last danmaku timestamp) */
+  netDurationSec?: number;
+  /** Duration comparison status between IPTV baseline and net-broadcast runtime */
+  durationStatus?: DurationMatchStatus;
+  /** Duration difference in seconds: iptvDurationSec - netDurationSec */
+  durationDeltaSec?: number;
   /** Optional per-episode source override: candidate animeId */
   overrideAnimeId?: number;
   /** Optional per-episode source override: candidate animeTitle */
@@ -335,6 +392,12 @@ export interface BatchMediaEntry {
   mediaCode?: string;
   /** Per-episode IPTV code map (1-based episode number -> code) for merged multi-row Excel manifests */
   episodeCodeMap?: Record<number, string>;
+  /** Series-level or single-row IPTV baseline duration in seconds */
+  iptvDurationSec?: number;
+  /** Per-episode IPTV baseline duration map (1-based episode number -> seconds) */
+  episodeDurationMap?: Record<number, number>;
+  /** Expected episode count when merging multiple single-episode Excel rows by title */
+  expectedEpisodeCount?: number;
   /** True when imported from an IPTV Excel manifest so exported IPTV JSON populates the code header */
   fromExcel?: boolean;
   mode: 'search' | 'match' | 'url';
@@ -467,6 +530,10 @@ export interface EpisodePromptPlaybook {
   plotSafeExemptions: string[];
   /** Show-specific puns, memes, or shared-universe crossover notes */
   memeAndCrossoverNotes: string;
+  /** Per-show non-plot spam/sponsor/activity/off-topic recurring terms auto-discovered by AI (applied only to this episode) */
+  episodeNoiseTerms?: string[];
+  /** Per-show character/entity equivalence alias groups (e.g. [["赵无极","赵老师","老赵"]]) */
+  aliasGroups?: string[][];
 }
 
 export interface VerifiedMediaContext {
@@ -536,6 +603,7 @@ export interface Cleaning14StepStats {
   s07SemanticGroups: number;
   s08TimeMoments: number;
   s09MergedEvents: number;
+  s095AiPreScreenDropped?: number;
   s10IntentEvents: number;
   s11AiRawGenerated: number;
   s12MachinePassed: number;
@@ -545,6 +613,8 @@ export interface Cleaning14StepStats {
   s135LlmAuditChecked?: number;
   s135LlmAuditRemoved?: number;
   s135LlmAuditFixed?: number;
+  s136EditorialPolished?: number;
+  s136EditorialDeduped?: number;
   s14FinalOnScreen: number;
 }
 

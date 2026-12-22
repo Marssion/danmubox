@@ -34,21 +34,29 @@ import type {
 import {
   buildCleaningHistoryRecord,
   buildSourceOrderEnvString,
-  clearCachedCleaningReports,
   loadActiveProfileId,
   loadCachedCleaningReports,
   loadCleaningHistory,
   loadDownloadHistory,
   loadProfiles,
   loadSettings,
-  removeCachedCleaningReport,
   saveActiveProfileId,
-  saveCachedCleaningReport,
-  saveCleaningHistory,
-  saveDownloadHistory,
   saveProfiles,
   saveSettings,
 } from './lib/storage';
+import {
+  clearPersistentCleaningHistory,
+  clearPersistentDownloadHistory,
+  deletePersistentCleaningRecord,
+  deletePersistentDownloadRecord,
+  hydratePersistentHistory,
+  loadFullCleaningReport,
+  MAX_CLEANING_HISTORY_RECORDS,
+  MAX_DOWNLOAD_HISTORY_RECORDS,
+  persistCleaningRecordAndReport,
+  persistDownloadHistory,
+} from './lib/historyStore';
+import type { HistoryPersistenceMode } from './lib/historyStore';
 import { DANMU_FORMATS, parseDanmuText } from './lib/danmuFormats';
 import {
   ensureEmbeddedApi,
@@ -154,6 +162,14 @@ export default function App() {
   const reportCacheRef = useRef<Map<string, CleaningRunReport>>(
     new Map(Object.entries(loadCachedCleaningReports()))
   );
+  const [availableReportIds, setAvailableReportIds] = useState<Set<string>>(
+    () => new Set(reportCacheRef.current.keys())
+  );
+  const [historyPersistenceMode, setHistoryPersistenceMode] =
+    useState<HistoryPersistenceMode>('disk');
+  const historyHydratedRef = useRef(false);
+  const cleaningHistoryRef = useRef<CleaningHistoryRecord[]>(cleaningHistory);
+  const downloadLogsRef = useRef<DownloadTaskItem[]>(downloadLogs);
   const [viewedCleanerReport, setViewedCleanerReport] =
     useState<CleaningRunReport | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -191,12 +207,66 @@ export default function App() {
   }, [activeProfileId]);
 
   useEffect(() => {
-    saveDownloadHistory(downloadLogs);
-  }, [downloadLogs]);
+    cleaningHistoryRef.current = cleaningHistory;
+  }, [cleaningHistory]);
 
   useEffect(() => {
-    saveCleaningHistory(cleaningHistory);
-  }, [cleaningHistory]);
+    downloadLogsRef.current = downloadLogs;
+  }, [downloadLogs]);
+
+  // Hydrate durable local disk / IndexedDB processing history on boot
+  useEffect(() => {
+    let cancelled = false;
+    void hydratePersistentHistory().then((hydrated) => {
+      if (cancelled) return;
+      setHistoryPersistenceMode(hydrated.persistenceMode);
+      setDownloadLogs((current) => {
+        const merged = new Map<string, DownloadTaskItem>();
+        for (const item of current) {
+          if (item.status === 'downloading') merged.set(item.id, item);
+        }
+        for (const item of hydrated.downloadHistory) {
+          if (!merged.has(item.id)) merged.set(item.id, item);
+        }
+        return Array.from(merged.values())
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+          .slice(0, MAX_DOWNLOAD_HISTORY_RECORDS);
+      });
+      setCleaningHistory((current) => {
+        const merged = new Map<string, CleaningHistoryRecord>();
+        for (const item of hydrated.cleaningHistory) {
+          merged.set(item.runId, item);
+        }
+        for (const item of current) {
+          if (!merged.has(item.runId)) merged.set(item.runId, item);
+        }
+        return Array.from(merged.values())
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+          .slice(0, MAX_CLEANING_HISTORY_RECORDS);
+      });
+      setAvailableReportIds(
+        (prev) =>
+          new Set([
+            ...prev,
+            ...hydrated.availableReportIds,
+            ...reportCacheRef.current.keys(),
+          ])
+      );
+      historyHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced durable persistence for download history changes
+  useEffect(() => {
+    if (!historyHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void persistDownloadHistory(downloadLogs);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [downloadLogs]);
 
   // Startup Priority #1: Guarantee API connectivity on any Mac/Win/Cloud launch!
   const bootstrapApiConnection = useCallback(
@@ -413,7 +483,7 @@ export default function App() {
       const id = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setDownloadLogs((prev) => [
         { ...entry, id, createdAt: Date.now() },
-        ...prev.slice(0, 99),
+        ...prev.slice(0, MAX_DOWNLOAD_HISTORY_RECORDS - 1),
       ]);
       return id;
     },
@@ -459,22 +529,42 @@ export default function App() {
   const handleCleaningReportCompleted = useCallback(
     (report: CleaningRunReport, options?: { fromBatch?: boolean }) => {
       reportCacheRef.current.set(report.runId, report);
-      saveCachedCleaningReport(report);
+      setAvailableReportIds((prev) => {
+        if (prev.has(report.runId)) return prev;
+        const next = new Set(prev);
+        next.add(report.runId);
+        return next;
+      });
       if (!options?.fromBatch) {
         setViewedCleanerReport(report);
       }
       const summary = buildCleaningHistoryRecord(report);
-      setCleaningHistory((prev) => [
+      const nextList = [
         summary,
-        ...prev.filter((r) => r.runId !== report.runId).slice(0, 59),
-      ]);
+        ...cleaningHistoryRef.current
+          .filter((r) => r.runId !== report.runId)
+          .slice(0, MAX_CLEANING_HISTORY_RECORDS - 1),
+      ];
+      cleaningHistoryRef.current = nextList;
+      setCleaningHistory(nextList);
+      void persistCleaningRecordAndReport(summary, report, nextList);
     },
     []
   );
 
-  const getCachedReport = useCallback((runId: string): CleaningRunReport | null => {
-    return reportCacheRef.current.get(runId) || null;
-  }, []);
+  const hasCachedReport = useCallback(
+    (runId: string): boolean => {
+      return availableReportIds.has(runId) || reportCacheRef.current.has(runId);
+    },
+    [availableReportIds]
+  );
+
+  const loadCachedReport = useCallback(
+    async (runId: string): Promise<CleaningRunReport | null> => {
+      return loadFullCleaningReport(runId, reportCacheRef.current);
+    },
+    []
+  );
 
   const handleOpenCleaningReportFromHistory = useCallback(
     (report: CleaningRunReport) => {
@@ -510,8 +600,18 @@ export default function App() {
   const handleDeleteCleaningRecord = useCallback(
     (runId: string) => {
       reportCacheRef.current.delete(runId);
-      removeCachedCleaningReport(runId);
-      setCleaningHistory((prev) => prev.filter((r) => r.runId !== runId));
+      setAvailableReportIds((prev) => {
+        if (!prev.has(runId)) return prev;
+        const next = new Set(prev);
+        next.delete(runId);
+        return next;
+      });
+      const nextList = cleaningHistoryRef.current.filter(
+        (r) => r.runId !== runId
+      );
+      cleaningHistoryRef.current = nextList;
+      setCleaningHistory(nextList);
+      void deletePersistentCleaningRecord(runId, nextList);
       notify('已删除该条清洗记录', 'info');
     },
     [notify]
@@ -519,20 +619,24 @@ export default function App() {
 
   const handleClearCleaningHistory = useCallback(() => {
     reportCacheRef.current.clear();
-    clearCachedCleaningReports();
+    setAvailableReportIds(new Set());
+    cleaningHistoryRef.current = [];
     setCleaningHistory([]);
+    void clearPersistentCleaningHistory();
     notify('已清空全部清洗记录', 'info');
   }, [notify]);
 
-  const handleDeleteDownloadRecord = useCallback(
-    (id: string) => {
-      setDownloadLogs((prev) => prev.filter((d) => d.id !== id));
-    },
-    []
-  );
+  const handleDeleteDownloadRecord = useCallback((id: string) => {
+    const nextList = downloadLogsRef.current.filter((d) => d.id !== id);
+    downloadLogsRef.current = nextList;
+    setDownloadLogs(nextList);
+    void deletePersistentDownloadRecord(id, nextList);
+  }, []);
 
   const handleClearDownloadHistory = useCallback(() => {
+    downloadLogsRef.current = [];
     setDownloadLogs([]);
+    void clearPersistentDownloadHistory();
     notify('已清空全部下载记录', 'info');
   }, [notify]);
 
@@ -1014,7 +1118,9 @@ export default function App() {
             <HistoryView
               cleaningHistory={cleaningHistory}
               downloadHistory={downloadLogs}
-              getCachedReport={getCachedReport}
+              hasCachedReport={hasCachedReport}
+              loadCachedReport={loadCachedReport}
+              persistenceMode={historyPersistenceMode}
               onOpenCleaningReport={handleOpenCleaningReportFromHistory}
               onInspectCleanedReport={handleInspectCleanedReport}
               onDeleteCleaningRecord={handleDeleteCleaningRecord}
@@ -1066,7 +1172,7 @@ export default function App() {
         open={drawerOpen}
         tasks={downloadLogs}
         onClose={() => setDrawerOpen(false)}
-        onClear={() => setDownloadLogs([])}
+        onClear={handleClearDownloadHistory}
       />
 
       {/* Non-intrusive Toast Feedback */}

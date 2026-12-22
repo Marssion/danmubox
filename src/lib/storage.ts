@@ -222,6 +222,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sourcePriority: DEFAULT_SOURCE_PRIORITY,
   sourcePriorityMode: 'rank',
   batchConcurrency: 3,
+  batchDownloadParallel: true,
+  batchDownloadConcurrency: 3,
+  batchCleanParallel: false,
+  batchCleanConcurrency: 2,
   theme: 'light',
   assConfig: {
     resolutionX: 1920,
@@ -271,6 +275,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     enforceIptv3TrackSpacing: true,
     enableFeedbackRewrite: true,
     enableFinalLlmAudit: true,
+    deepAiQualityAudit: true,
     autoDraftEpisodeDossier: true,
     customGenreTags: [],
     customEntitiesText: '',

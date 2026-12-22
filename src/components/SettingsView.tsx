@@ -1115,25 +1115,91 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500 dark:text-slate-400">
-              批量解析并发数：
-            </span>
-            <input
-              type="number"
-              min={1}
-              max={6}
-              value={settings.batchConcurrency}
-              onChange={(e) =>
-                onUpdateSettings({
-                  batchConcurrency: Math.max(
-                    1,
-                    Math.min(6, Number(e.target.value) || 3)
-                  ),
-                })
-              }
-              className="w-16 h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
-            />
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500 dark:text-slate-400">
+                批量解析并发数：
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={6}
+                value={settings.batchConcurrency}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    batchConcurrency: Math.max(
+                      1,
+                      Math.min(6, Number(e.target.value) || 3)
+                    ),
+                  })
+                }
+                className="w-16 h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.batchDownloadParallel !== false}
+                  onChange={(e) =>
+                    onUpdateSettings({ batchDownloadParallel: e.target.checked })
+                  }
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>多集并发下载</span>
+              </label>
+              {settings.batchDownloadParallel !== false && (
+                <input
+                  type="number"
+                  min={2}
+                  max={6}
+                  value={settings.batchDownloadConcurrency || 3}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      batchDownloadConcurrency: Math.max(
+                        2,
+                        Math.min(6, Number(e.target.value) || 3)
+                      ),
+                    })
+                  }
+                  className="w-14 h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  title="同时下载的剧集并发数（建议 3~4）"
+                />
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.batchCleanParallel)}
+                  onChange={(e) =>
+                    onUpdateSettings({ batchCleanParallel: e.target.checked })
+                  }
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>多集并行清洗</span>
+              </label>
+              {settings.batchCleanParallel && (
+                <select
+                  value={Math.max(2, Math.min(3, settings.batchCleanConcurrency || 2))}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      batchCleanConcurrency: Math.max(
+                        2,
+                        Math.min(3, Number(e.target.value) || 2)
+                      ),
+                    })
+                  }
+                  className="h-8 px-2 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                  title="同时清洗的剧集数（会自动按比例分摊单集模型并发，避免触发限流）"
+                >
+                  <option value={2}>2 集并行</option>
+                  <option value={3}>3 集并行</option>
+                </select>
+              )}
+            </div>
           </div>
         </div>
 

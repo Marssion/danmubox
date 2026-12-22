@@ -28,6 +28,8 @@ import {
 import { GENRE_PROFILES } from '../lib/danmuCleaner';
 import { generateCleaningAuditHtml } from '../lib/cleaningReport';
 
+import type { HistoryPersistenceMode } from '../lib/historyStore';
+
 function formatFileSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
@@ -38,7 +40,9 @@ function formatFileSize(bytes?: number): string {
 interface HistoryViewProps {
   cleaningHistory: CleaningHistoryRecord[];
   downloadHistory: DownloadTaskItem[];
-  getCachedReport: (runId: string) => CleaningRunReport | null;
+  hasCachedReport: (runId: string) => boolean;
+  loadCachedReport: (runId: string) => Promise<CleaningRunReport | null>;
+  persistenceMode?: HistoryPersistenceMode;
   onOpenCleaningReport: (report: CleaningRunReport) => void;
   onInspectCleanedReport: (report: CleaningRunReport) => void;
   onDeleteCleaningRecord: (runId: string) => void;
@@ -64,7 +68,9 @@ function formatDateTime(ts: number): string {
 export const HistoryView: React.FC<HistoryViewProps> = ({
   cleaningHistory,
   downloadHistory,
-  getCachedReport,
+  hasCachedReport,
+  loadCachedReport,
+  persistenceMode = 'disk',
   onOpenCleaningReport,
   onInspectCleanedReport,
   onDeleteCleaningRecord,
@@ -78,6 +84,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [selectedRunIds, setSelectedRunIds] = useState<Record<string, boolean>>({});
   const [batchExporting, setBatchExporting] = useState(false);
+  const [loadingActionKey, setLoadingActionKey] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState<'none' | 'cleaning' | 'download'>('none');
 
   const totals = useMemo(() => {
@@ -117,8 +124,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   }, [cleaningHistory, query]);
 
   const exportableCleaning = useMemo(
-    () => filteredCleaning.filter((r) => Boolean(getCachedReport(r.runId))),
-    [filteredCleaning, getCachedReport]
+    () => filteredCleaning.filter((r) => hasCachedReport(r.runId)),
+    [filteredCleaning, hasCachedReport]
   );
 
   const selectedExportable = useMemo(
@@ -137,39 +144,70 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     );
   }, [downloadHistory, query]);
 
-  const handleDownloadHtmlReport = (rec: CleaningHistoryRecord) => {
-    const full = getCachedReport(rec.runId);
-    if (!full) {
-      onNotify('该历史记录仅保留摘要，完整报告已超出本地缓存上限（本地保留最近 12 份，本次会话全部保留）', 'info');
-      return;
+  const withLoadedReport = async (
+    runId: string,
+    action: 'open' | 'json' | 'html' | 'inspect',
+    handler: (full: CleaningRunReport) => void
+  ) => {
+    const key = `${runId}:${action}`;
+    setLoadingActionKey(key);
+    try {
+      const full = await loadCachedReport(runId);
+      if (!full) {
+        onNotify('未找到该条记录对应的完整报告文件（仅保留摘要统计）', 'info');
+        return;
+      }
+      handler(full);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : '读取完整清洗报告失败',
+        'error'
+      );
+    } finally {
+      setLoadingActionKey((prev) => (prev === key ? null : prev));
     }
-    const stem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
-    const html = generateCleaningAuditHtml(full);
-    triggerBrowserDownload(html, `${stem}.html`, 'text/html;charset=utf-8');
-    onNotify(`已下载历史审核报告：${stem}.html`, 'success');
+  };
+
+  const handleOpenReport = (rec: CleaningHistoryRecord) => {
+    void withLoadedReport(rec.runId, 'open', (full) => {
+      onOpenCleaningReport(full);
+    });
+  };
+
+  const handleInspectReport = (rec: CleaningHistoryRecord) => {
+    void withLoadedReport(rec.runId, 'inspect', (full) => {
+      onInspectCleanedReport(full);
+    });
+  };
+
+  const handleDownloadHtmlReport = (rec: CleaningHistoryRecord) => {
+    void withLoadedReport(rec.runId, 'html', (full) => {
+      const stem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
+      const html = generateCleaningAuditHtml(full);
+      triggerBrowserDownload(html, `${stem}.html`, 'text/html;charset=utf-8');
+      onNotify(`已下载历史审核报告：${stem}.html`, 'success');
+    });
   };
 
   const handleDownloadCleanedJson = (rec: CleaningHistoryRecord) => {
-    const full = getCachedReport(rec.runId);
-    if (!full) {
-      onNotify('该历史记录仅保留摘要，完整清洗成片已超出本地缓存上限', 'info');
-      return;
-    }
-    const stem = sanitizeFileName(`${full.title}_${full.episode}_cleaned`);
-    triggerBrowserDownload(full.outputIptvJson, `${stem}.json`, 'application/json;charset=utf-8');
-    onNotify(`已导出历史清洗成片：${stem}.json`, 'success');
+    void withLoadedReport(rec.runId, 'json', (full) => {
+      const stem = sanitizeFileName(`${full.title}_${full.episode}_cleaned`);
+      triggerBrowserDownload(full.outputIptvJson, `${stem}.json`, 'application/json;charset=utf-8');
+      onNotify(`已导出历史清洗成片：${stem}.json`, 'success');
+    });
   };
 
   const handleBatchExportSelected = async () => {
     if (selectedExportable.length === 0) {
-      onNotify('请先勾选至少一条带缓存的清洗记录', 'info');
+      onNotify('请先勾选至少一条包含完整报告的清洗记录', 'info');
       return;
     }
     setBatchExporting(true);
     try {
       const zip = new JSZip();
+      let exportedCount = 0;
       for (const rec of selectedExportable) {
-        const full = getCachedReport(rec.runId);
+        const full = await loadCachedReport(rec.runId);
         if (!full) continue;
         const folder =
           selectedExportable.length > 1
@@ -179,13 +217,18 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         const htmlStem = sanitizeFileName(`${full.title}_${full.episode}_弹幕清洗审核报告`);
         folder.file(`${jsonStem}.json`, full.outputIptvJson);
         folder.file(`${htmlStem}.html`, generateCleaningAuditHtml(full));
+        exportedCount++;
+      }
+      if (exportedCount === 0) {
+        onNotify('未读取到可导出的完整清洗报告', 'info');
+        return;
       }
       const blob = await zip.generateAsync({ type: 'blob' });
       const dateStamp = new Date().toISOString().slice(0, 10);
-      const zipName = `DanmuBox_历史清洗批量导出_${dateStamp}_${selectedExportable.length}集.zip`;
+      const zipName = `DanmuBox_历史清洗批量导出_${dateStamp}_${exportedCount}集.zip`;
       triggerBrowserDownload(blob, zipName, 'application/zip');
       onNotify(
-        `已批量打包导出 ${selectedExportable.length} 集清洗成片 (IPTV JSON) 与 HTML 审核报告`,
+        `已批量打包导出 ${exportedCount} 集清洗成片 (IPTV JSON) 与 HTML 审核报告`,
         'success'
       );
     } catch (err) {
@@ -212,7 +255,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               处理记录（下载记录与弹幕清洗历史）
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              自动持久化保存本机所有弹幕下载记录、清洗统计、Token 消耗明细与最近 12 份完整可视化审核报告（本次会话全部可批量导出）
+              {persistenceMode === 'disk'
+                ? '已自动持久化保存到本机磁盘（最多保留 300 条完整清洗报告与成片、500 条下载记录），刷新、重启或打包桌面程序后均永久保留'
+                : '已自动持久化保存到本地浏览器数据库（IndexedDB，最多保留 300 条清洗记录与完整成片、500 条下载记录），刷新页面不丢失'}
             </p>
           </div>
 
@@ -265,7 +310,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               {cleaningHistory.length} 次
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">
-              本地持久化保存最近 60 条
+              本机持久化保存最近 300 条（含完整成片）
             </div>
           </div>
 
@@ -295,7 +340,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               {downloadHistory.length} 次
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">
-              已完成 {totals.doneDownloads} 次（最多保留 150 条）
+              已完成 {totals.doneDownloads} 次（最多保留 500 条）
             </div>
           </div>
         </div>
@@ -401,8 +446,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             ) : (
               <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
                 {filteredCleaning.map((rec) => {
-                  const fullReport = getCachedReport(rec.runId);
+                  const hasReport = hasCachedReport(rec.runId);
                   const isExpanded = Boolean(expandedIds[rec.id]);
+                  const isBusy = loadingActionKey?.startsWith(`${rec.runId}:`) ?? false;
                   const totalTok =
                     rec.usage.totalTokens ??
                     rec.usage.promptTokens +
@@ -421,8 +467,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         <div className="min-w-0 flex items-start gap-2.5">
                           <input
                             type="checkbox"
-                            disabled={!fullReport}
-                            checked={Boolean(fullReport && selectedRunIds[rec.runId])}
+                            disabled={!hasReport}
+                            checked={Boolean(hasReport && selectedRunIds[rec.runId])}
                             onChange={(e) =>
                               setSelectedRunIds((prev) => ({
                                 ...prev,
@@ -430,9 +476,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                               }))
                             }
                             title={
-                              fullReport
+                              hasReport
                                 ? '勾选加入批量导出 ZIP'
-                                : '仅保留历史摘要，完整成片已超出本地缓存上限'
+                                : '该记录仅保留历史摘要，无完整报告文件'
                             }
                             className="mt-1 rounded border-slate-300 text-blue-600 focus:ring-blue-600 disabled:opacity-30"
                           />
@@ -465,38 +511,58 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
                         {/* Actions */}
                         <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                          {fullReport && (
+                          {hasReport && (
                             <>
                               <button
                                 type="button"
-                                onClick={() => onOpenCleaningReport(fullReport)}
-                                className="h-7 px-2.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-950/70 rounded inline-flex items-center gap-1 cursor-pointer"
+                                disabled={isBusy}
+                                onClick={() => handleOpenReport(rec)}
+                                className="h-7 px-2.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-950/70 rounded inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                               >
-                                <FileText className="w-3 h-3" />
+                                {loadingActionKey === `${rec.runId}:open` ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <FileText className="w-3 h-3" />
+                                )}
                                 查看报告
                               </button>
                               <button
                                 type="button"
+                                disabled={isBusy}
                                 onClick={() => handleDownloadCleanedJson(rec)}
-                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                               >
-                                <Download className="w-3 h-3" />
+                                {loadingActionKey === `${rec.runId}:json` ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
                                 IPTV JSON
                               </button>
                               <button
                                 type="button"
+                                disabled={isBusy}
                                 onClick={() => handleDownloadHtmlReport(rec)}
-                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                               >
-                                <Download className="w-3 h-3" />
+                                {loadingActionKey === `${rec.runId}:html` ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
                                 HTML 报告
                               </button>
                               <button
                                 type="button"
-                                onClick={() => onInspectCleanedReport(fullReport)}
-                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                                disabled={isBusy}
+                                onClick={() => handleInspectReport(rec)}
+                                className="h-7 px-2.5 text-xs text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                               >
-                                <Eye className="w-3 h-3" />
+                                {loadingActionKey === `${rec.runId}:inspect` ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Eye className="w-3 h-3" />
+                                )}
                                 预览成片
                               </button>
                             </>
@@ -599,9 +665,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                               {rec.usage.embeddingRequests} 次（向量 Token{' '}
                               {rec.usage.embeddingTokens.toLocaleString()}）
                             </div>
-                            {!fullReport && (
+                            {!hasReport && (
                               <div className="font-sans text-amber-600 dark:text-amber-400">
-                                提示：仅保留历史摘要数据（浏览器本地缓存默认保留最近 12 份完整报告与成片，本次会话全部保留）。
+                                提示：该历史记录仅保留摘要统计，未找到对应的完整报告文件。
                               </div>
                             )}
                           </div>

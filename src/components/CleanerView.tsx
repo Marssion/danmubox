@@ -32,6 +32,7 @@ import type {
   CleaningRunReport,
   DanmuInspectionPayload,
   MediaLookupProfile,
+  TimelineAlignConfig,
   VerifiedMediaContext,
 } from '../types/danmu';
 import {
@@ -63,6 +64,12 @@ import {
   generateCleaningAuditHtml,
 } from '../lib/cleaningReport';
 import { MediaDossierWorkbench } from './MediaDossierWorkbench';
+import { TimelineAlignPanel } from './TimelineAlignPanel';
+import {
+  applyTimelineAlignment,
+  createDefaultAlignConfig,
+  hasEffectiveAlignment,
+} from '../lib/timelineAlign';
 import {
   clearPersistedBatchQueue,
   loadPersistedBatchQueue,
@@ -181,6 +188,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
   );
   const [loadingMedia, setLoadingMedia] = useState(false);
   const [draftingAi, setDraftingAi] = useState(false);
+  const [alignConfig, setAlignConfig] = useState<TimelineAlignConfig>(() =>
+    createDefaultAlignConfig(sourcePayload?.iptvDurationSec)
+  );
 
   // Batch Cleaning Queue & Batch Export State (persisted in IndexedDB across refreshes)
   const [batchMode, setBatchMode] = useState(false);
@@ -230,6 +240,37 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       patchCleaning({ customGenreTags: merged });
     }
   };
+
+  const sourceNetDurationSec = useMemo(() => {
+    if (!sourcePayload) return undefined;
+    if (typeof sourcePayload.videoDuration === 'number' && sourcePayload.videoDuration > 0) {
+      return Math.round(sourcePayload.videoDuration);
+    }
+    if (sourcePayload.items.length > 0) {
+      let maxT = 0;
+      for (const it of sourcePayload.items) {
+        if (it.time > maxT) maxT = it.time;
+      }
+      if (maxT > 0) return Math.round(maxT);
+    }
+    return undefined;
+  }, [sourcePayload]);
+
+  // Reset / initialize pre-cleaning timeline alignment whenever sourcePayload switches
+  useEffect(() => {
+    if (!sourcePayload) {
+      setAlignConfig(createDefaultAlignConfig(undefined));
+      return;
+    }
+    setAlignConfig(
+      sourcePayload.alignConfig
+        ? {
+            ...sourcePayload.alignConfig,
+            segments: sourcePayload.alignConfig.segments.map((s) => ({ ...s })),
+          }
+        : createDefaultAlignConfig(sourcePayload.iptvDurationSec)
+    );
+  }, [sourcePayload]);
 
   const checkpointExists = useMemo(() => {
     if (!sourcePayload || sourcePayload.items.length === 0) return false;
@@ -654,9 +695,26 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       setBatchTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
     };
 
-    for (let idx = 0; idx < queue.length; idx++) {
-      if (ctrl.signal.aborted) break;
-      const task = queue[idx];
+    const requestedParallel = settings.batchCleanParallel
+      ? Math.max(1, Math.min(3, Number(settings.batchCleanConcurrency) || 2))
+      : 1;
+    const workerCount = Math.min(requestedParallel, queue.length);
+    // When cleaning multiple episodes concurrently, divide per-episode LLM concurrency cleanly so API rate limits stay stable
+    const effectiveCleaningConfig =
+      workerCount > 1
+        ? {
+            ...cleaningConfig,
+            concurrency: Math.max(
+              4,
+              Math.floor((cleaningConfig.concurrency || 10) / workerCount)
+            ),
+          }
+        : cleaningConfig;
+
+    let cursor = 0;
+
+    const processOneTask = async (task: BatchCleanTask) => {
+      if (ctrl.signal.aborted) return;
       const title = task.payload.iptvMeta?.title || task.payload.title || '未命名作品';
       const episode = task.payload.iptvMeta?.episode || task.payload.subtitle || '第1集';
 
@@ -737,7 +795,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           videoDuration: task.payload.videoDuration,
           items: task.payload.items,
           aiConfig,
-          cleaningConfig,
+          cleaningConfig: effectiveCleaningConfig,
           iptvConfig: settings.iptvConfig,
           verifiedContext: taskDossier,
           resumeFromCheckpoint: true,
@@ -768,7 +826,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
             status: 'paused',
             statusText: '已暂停，点击「继续批量清洗」可从当前断点续洗',
           });
-          break;
+          return;
         }
         errCount++;
         const msg = err instanceof Error ? err.message : '批量清洗失败';
@@ -778,7 +836,17 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           statusText: `失败：${msg}`,
         });
       }
-    }
+    };
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!ctrl.signal.aborted) {
+          const idx = cursor++;
+          if (idx >= queue.length) break;
+          await processOneTask(queue[idx]);
+        }
+      })
+    );
 
     setBatchRunning(false);
     batchAbortRef.current = null;
@@ -931,11 +999,33 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     const title = sourcePayload.iptvMeta?.title || sourcePayload.title || '未命名作品';
     const episode = sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集';
 
+    let effectiveItems = sourcePayload.items;
+    let effectiveDuration = sourcePayload.videoDuration;
+    let alignSummary: ReturnType<typeof applyTimelineAlignment>['summary'] | null = null;
+
+    if (hasEffectiveAlignment(alignConfig)) {
+      const aligned = applyTimelineAlignment(
+        sourcePayload.items,
+        alignConfig,
+        sourceNetDurationSec
+      );
+      if (aligned.items.length === 0) {
+        onNotify(
+          '时间轴对齐裁剪后剩余 0 条弹幕，请检查片头偏移、删减区间或 IPTV 基准片长设置',
+          'error'
+        );
+        return;
+      }
+      effectiveItems = aligned.items;
+      effectiveDuration = aligned.summary.effectiveDurationSec || sourcePayload.videoDuration;
+      alignSummary = aligned.summary;
+    }
+
     if (!resume) {
       clearCleaningCheckpoint(
         title,
         episode,
-        sourcePayload.items,
+        effectiveItems,
         cleaningConfig.genre,
         aiConfig.mode === 'rules-only' ? 'rules-only' : aiConfig.model
       );
@@ -949,7 +1039,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       stage: 0,
       stageLabel: '段 0 · 初始化',
       percent: 2,
-      detail: '准备启动 14 道工序合规清洗与 AI 改写引擎…',
+      detail: alignSummary
+        ? `已完成洗前时间轴对齐（${alignSummary.inputCount} → ${alignSummary.outputCount} 条），启动清洗引擎…`
+        : '准备启动 14 道工序合规清洗与 AI 改写引擎…',
     });
 
     try {
@@ -961,8 +1053,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         animeId: sourcePayload.iptvMeta?.anime_id ?? sourcePayload.animeId,
         episodeId: sourcePayload.iptvMeta?.episode_id ?? sourcePayload.commentId,
         keyword: sourcePayload.iptvMeta?.keyword ?? sourcePayload.keyword,
-        videoDuration: sourcePayload.videoDuration,
-        items: sourcePayload.items,
+        videoDuration: effectiveDuration,
+        items: effectiveItems,
         aiConfig,
         cleaningConfig,
         iptvConfig: settings.iptvConfig,
@@ -977,8 +1069,11 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       setReport(result);
       setResultTab('report');
       onReportCompleted?.(result);
+      const alignNote = alignSummary
+        ? `（洗前对齐 ${alignSummary.inputCount} → ${alignSummary.outputCount} 条）`
+        : '';
       onNotify(
-        `清洗完成：${result.stage0InputCount} → ${result.outputItems.length} 条（${result.actualPerMinute} 条/分，消耗 ${result.usage.totalTokens.toLocaleString()} Tokens），已写入处理记录`,
+        `清洗完成${alignNote}：${result.stage0InputCount} → ${result.outputItems.length} 条（${result.actualPerMinute} 条/分，消耗 ${result.usage.totalTokens.toLocaleString()} Tokens），已写入处理记录`,
         'success'
       );
     } catch (err) {
@@ -1894,6 +1989,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       <input
                         type="checkbox"
                         disabled={running}
+                        checked={cleaningConfig.deepAiQualityAudit !== false}
+                        onChange={(e) =>
+                          patchCleaning({ deepAiQualityAudit: e.target.checked })
+                        }
+                        className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span>
+                        深度 AI 质量精审（增加独立 AI 语义预筛非剧情簇 + 二轮口感精修与邻近套话去重，优先保证任何新剧清洗质量）
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={running}
                         checked={cleaningConfig.enforceIptv3TrackSpacing}
                         onChange={(e) =>
                           patchCleaning({ enforceIptv3TrackSpacing: e.target.checked })
@@ -1956,6 +2065,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                           concurrency: 10,
                           allowMemeVerbatim: true,
                           enableFinalLlmAudit: true,
+                          deepAiQualityAudit: true,
                         })
                       }
                       className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
@@ -2186,6 +2296,42 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                       />
                       <span>附带弹幕明细 CSV</span>
                     </label>
+                    <span className="text-slate-300 dark:text-slate-700">|</span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <label
+                        className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer"
+                        title="开启后将同时清洗多集，并自动均摊单集模型并发数以防 API 限流"
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={batchRunning}
+                          checked={Boolean(settings.batchCleanParallel)}
+                          onChange={(e) =>
+                            onUpdateSettings({ batchCleanParallel: e.target.checked })
+                          }
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                        />
+                        <span>多集并行清洗</span>
+                      </label>
+                      {settings.batchCleanParallel && (
+                        <select
+                          disabled={batchRunning}
+                          value={Math.max(2, Math.min(3, settings.batchCleanConcurrency || 2))}
+                          onChange={(e) =>
+                            onUpdateSettings({
+                              batchCleanConcurrency: Math.max(
+                                2,
+                                Math.min(3, Number(e.target.value) || 2)
+                              ),
+                            })
+                          }
+                          className="h-7 px-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                        >
+                          <option value={2}>2 集并行</option>
+                          <option value={3}>3 集并行</option>
+                        </select>
+                      )}
+                    </div>
                   </div>
 
                   <button
@@ -2392,35 +2538,44 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
             </div>
           ) : !report ? (
             sourcePayload && dossier && !running ? (
-              <MediaDossierWorkbench
-                rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
-                rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
-                itemCount={sourcePayload.items.length}
-                durationSec={
-                  sourcePayload.videoDuration ||
-                  (sourcePayload.items.length > 0
-                    ? sourcePayload.items[sourcePayload.items.length - 1].time
-                    : 0)
-                }
-                targetPerMinute={cleaningConfig.targetPerMinute}
-                dossier={dossier}
-                danmakuCandidates={danmakuCandidates}
-                customGenreTags={customGenreTags}
-                autoDraftEnabled={autoDraftEnabled}
-                loadingMedia={loadingMedia}
-                draftingAi={draftingAi}
-                canUseLlm={canUseLlmNow}
-                running={running}
-                hasExistingReport={false}
-                onChangeDossier={(updater) => setDossier((prev) => (prev ? updater(prev) : prev))}
-                onAddCustomGenreTags={addCustomGenreTags}
-                onToggleAutoDraft={(enabled) => patchCleaning({ autoDraftEpisodeDossier: enabled })}
-                onRelookup={(q) => void handleRelookupMedia(q)}
-                onDraftWithAi={() => void handleDraftDossierWithAi()}
-                onResetDossier={handleResetDossier}
-                onStartCleaning={() => void handleRunCleaning(false)}
-                onOpenLocalFile={() => fileInputRef.current?.click()}
-              />
+              <div className="flex-1 flex flex-col min-h-0">
+                <TimelineAlignPanel
+                  items={sourcePayload.items}
+                  netDurationSec={sourceNetDurationSec}
+                  config={alignConfig}
+                  onChange={setAlignConfig}
+                  disabled={running}
+                />
+                <MediaDossierWorkbench
+                  rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
+                  rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
+                  itemCount={sourcePayload.items.length}
+                  durationSec={
+                    sourcePayload.videoDuration ||
+                    (sourcePayload.items.length > 0
+                      ? sourcePayload.items[sourcePayload.items.length - 1].time
+                      : 0)
+                  }
+                  targetPerMinute={cleaningConfig.targetPerMinute}
+                  dossier={dossier}
+                  danmakuCandidates={danmakuCandidates}
+                  customGenreTags={customGenreTags}
+                  autoDraftEnabled={autoDraftEnabled}
+                  loadingMedia={loadingMedia}
+                  draftingAi={draftingAi}
+                  canUseLlm={canUseLlmNow}
+                  running={running}
+                  hasExistingReport={false}
+                  onChangeDossier={(updater) => setDossier((prev) => (prev ? updater(prev) : prev))}
+                  onAddCustomGenreTags={addCustomGenreTags}
+                  onToggleAutoDraft={(enabled) => patchCleaning({ autoDraftEpisodeDossier: enabled })}
+                  onRelookup={(q) => void handleRelookupMedia(q)}
+                  onDraftWithAi={() => void handleDraftDossierWithAi()}
+                  onResetDossier={handleResetDossier}
+                  onStartCleaning={() => void handleRunCleaning(false)}
+                  onOpenLocalFile={() => fileInputRef.current?.click()}
+                />
+              </div>
             ) : (
               <div
                 onDragOver={(e) => e.preventDefault()}
@@ -2624,39 +2779,48 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
               {/* Tab Content Body */}
               {resultTab === 'dossier' && sourcePayload && dossier ? (
-                <MediaDossierWorkbench
-                  rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
-                  rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
-                  itemCount={sourcePayload.items.length}
-                  durationSec={
-                    sourcePayload.videoDuration ||
-                    (sourcePayload.items.length > 0
-                      ? sourcePayload.items[sourcePayload.items.length - 1].time
-                      : 0)
-                  }
-                  targetPerMinute={cleaningConfig.targetPerMinute}
-                  dossier={dossier}
-                  danmakuCandidates={danmakuCandidates}
-                  customGenreTags={customGenreTags}
-                  autoDraftEnabled={autoDraftEnabled}
-                  loadingMedia={loadingMedia}
-                  draftingAi={draftingAi}
-                  canUseLlm={canUseLlmNow}
-                  running={running}
-                  hasExistingReport={true}
-                  onChangeDossier={(updater) =>
-                    setDossier((prev) => (prev ? updater(prev) : prev))
-                  }
-                  onAddCustomGenreTags={addCustomGenreTags}
-                  onToggleAutoDraft={(enabled) =>
-                    patchCleaning({ autoDraftEpisodeDossier: enabled })
-                  }
-                  onRelookup={(q) => void handleRelookupMedia(q)}
-                  onDraftWithAi={() => void handleDraftDossierWithAi()}
-                  onResetDossier={handleResetDossier}
-                  onStartCleaning={() => void handleRunCleaning(false)}
-                  onOpenLocalFile={() => fileInputRef.current?.click()}
-                />
+                <div className="flex-1 flex flex-col min-h-0">
+                  <TimelineAlignPanel
+                    items={sourcePayload.items}
+                    netDurationSec={sourceNetDurationSec}
+                    config={alignConfig}
+                    onChange={setAlignConfig}
+                    disabled={running}
+                  />
+                  <MediaDossierWorkbench
+                    rawTitle={sourcePayload.iptvMeta?.title || sourcePayload.title}
+                    rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
+                    itemCount={sourcePayload.items.length}
+                    durationSec={
+                      sourcePayload.videoDuration ||
+                      (sourcePayload.items.length > 0
+                        ? sourcePayload.items[sourcePayload.items.length - 1].time
+                        : 0)
+                    }
+                    targetPerMinute={cleaningConfig.targetPerMinute}
+                    dossier={dossier}
+                    danmakuCandidates={danmakuCandidates}
+                    customGenreTags={customGenreTags}
+                    autoDraftEnabled={autoDraftEnabled}
+                    loadingMedia={loadingMedia}
+                    draftingAi={draftingAi}
+                    canUseLlm={canUseLlmNow}
+                    running={running}
+                    hasExistingReport={true}
+                    onChangeDossier={(updater) =>
+                      setDossier((prev) => (prev ? updater(prev) : prev))
+                    }
+                    onAddCustomGenreTags={addCustomGenreTags}
+                    onToggleAutoDraft={(enabled) =>
+                      patchCleaning({ autoDraftEpisodeDossier: enabled })
+                    }
+                    onRelookup={(q) => void handleRelookupMedia(q)}
+                    onDraftWithAi={() => void handleDraftDossierWithAi()}
+                    onResetDossier={handleResetDossier}
+                    onStartCleaning={() => void handleRunCleaning(false)}
+                    onOpenLocalFile={() => fileInputRef.current?.click()}
+                  />
+                </div>
               ) : (
               <div className="flex-1 overflow-y-auto">
                 {resultTab === 'report' && (
@@ -2786,6 +2950,22 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                                 {report.strategyAnalysis.promptPlaybook.memeAndCrossoverNotes}
                               </div>
                             )}
+                            {report.strategyAnalysis.promptPlaybook.episodeNoiseTerms &&
+                              report.strategyAnalysis.promptPlaybook.episodeNoiseTerms.length > 0 && (
+                                <div>
+                                  <span className="text-slate-500">本集自动诊断非剧情杂讯词：</span>
+                                  {report.strategyAnalysis.promptPlaybook.episodeNoiseTerms.join('、')}
+                                </div>
+                              )}
+                            {report.strategyAnalysis.promptPlaybook.aliasGroups &&
+                              report.strategyAnalysis.promptPlaybook.aliasGroups.length > 0 && (
+                                <div>
+                                  <span className="text-slate-500">角色 / 译名等价别名组：</span>
+                                  {report.strategyAnalysis.promptPlaybook.aliasGroups
+                                    .map((g) => g.join('='))
+                                    .join('；')}
+                                </div>
+                              )}
                           </div>
                         )}
 
@@ -2898,6 +3078,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               </div>
                               <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-1">
                                 → {report.stepStats.s09MergedEvents} 个事件
+                                {(report.stepStats.s095AiPreScreenDropped ?? 0) > 0
+                                  ? ` · AI预筛-${report.stepStats.s095AiPreScreenDropped}`
+                                  : ''}
                               </div>
                             </div>
                           </div>
@@ -2958,7 +3141,12 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                               </div>
                               <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-1">
                                 {(report.stepStats.s135LlmAuditChecked ?? 0) > 0
-                                  ? `审 ${report.stepStats.s135LlmAuditChecked} · 删 ${report.stepStats.s135LlmAuditRemoved ?? 0} · 改 ${report.stepStats.s135LlmAuditFixed ?? 0}`
+                                  ? `审 ${report.stepStats.s135LlmAuditChecked} · 删 ${report.stepStats.s135LlmAuditRemoved ?? 0} · 改 ${report.stepStats.s135LlmAuditFixed ?? 0}${
+                                      (report.stepStats.s136EditorialPolished ?? 0) > 0 ||
+                                      (report.stepStats.s136EditorialDeduped ?? 0) > 0
+                                        ? `（二轮精修 ${report.stepStats.s136EditorialPolished ?? 0}/去重 ${report.stepStats.s136EditorialDeduped ?? 0}）`
+                                        : ''
+                                    }`
                                   : '离线/未启用'}
                               </div>
                             </div>

@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import type { BatchMediaEntry, EpisodeItem } from '../types/danmu';
+import { parseDurationToSeconds } from './timelineAlign';
 
 export interface ParsedExcelSheet {
   sheetName: string;
@@ -17,6 +18,7 @@ export interface ExcelColumnMapping {
   titleCol: number; // >= 0 required
   episodeCol: number; // -1 = none
   sourceCol: number; // -1 = none
+  durationCol: number; // -1 = none
   groupByTitle: boolean; // Merge rows with same title into one series entry with per-episode code map
 }
 
@@ -43,6 +45,11 @@ const EPISODE_HEADER_PATTERNS = [
 const SOURCE_HEADER_PATTERNS = [
   /^来源$|^平台$|^弹幕源$|^指定平台$|^指定来源$|^版本$/i,
   /来源|平台|source|platform/i,
+];
+
+const DURATION_HEADER_PATTERNS = [
+  /^iptv\s*片长$|^iptv\s*时长$|^基准片长$|^片长$|^时长$/i,
+  /iptv.*(?:片长|时长)|基准片长|片长|时长|duration|runtime/i,
 ];
 
 function matchColumnIndex(headers: string[], patterns: RegExp[], exclude = new Set<number>()): number {
@@ -72,11 +79,15 @@ export function autoDetectExcelMapping(headers: string[]): ExcelColumnMapping {
   const sourceCol = matchColumnIndex(headers, SOURCE_HEADER_PATTERNS, used);
   if (sourceCol >= 0) used.add(sourceCol);
 
+  const durationCol = matchColumnIndex(headers, DURATION_HEADER_PATTERNS, used);
+  if (durationCol >= 0) used.add(durationCol);
+
   return {
     codeCol,
     titleCol,
     episodeCol,
     sourceCol,
+    durationCol,
     groupByTitle: true,
   };
 }
@@ -231,6 +242,7 @@ export function buildBatchEntriesFromExcel(
     episodeRaw: string;
     singleEpNum: number | null;
     explicitSource?: string;
+    durationSec: number | null;
   }
 
   const parsedRows: RawRowItem[] = [];
@@ -240,6 +252,7 @@ export function buildBatchEntriesFromExcel(
     const code = mapping.codeCol >= 0 ? (row[mapping.codeCol] || '').trim() : '';
     const episodeRaw = mapping.episodeCol >= 0 ? (row[mapping.episodeCol] || '').trim() : '';
     const sourceRaw = mapping.sourceCol >= 0 ? (row[mapping.sourceCol] || '').trim() : '';
+    const durationRaw = mapping.durationCol >= 0 ? (row[mapping.durationCol] || '').trim() : '';
     parsedRows.push({
       rowIdx: idx,
       code,
@@ -247,6 +260,7 @@ export function buildBatchEntriesFromExcel(
       episodeRaw,
       singleEpNum: parseSingleEpisodeNumber(episodeRaw),
       explicitSource: normalizeSourceCell(sourceRaw),
+      durationSec: parseDurationToSeconds(durationRaw),
     });
   });
 
@@ -256,12 +270,17 @@ export function buildBatchEntriesFromExcel(
       const isMatch = !isUrl && (VIDEO_EXT_RE.test(r.title) || SEASON_EP_RE.test(r.title));
       const episodeCodeMap: Record<number, string> | undefined =
         r.singleEpNum && r.code ? { [r.singleEpNum]: r.code } : undefined;
+      const episodeDurationMap: Record<number, number> | undefined =
+        r.singleEpNum && r.durationSec ? { [r.singleEpNum]: r.durationSec } : undefined;
       return {
         id: `xlsx-${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
         rawInput: [r.code, r.title, r.episodeRaw, r.explicitSource].filter(Boolean).join(' | '),
         queryTitle: r.title,
         mediaCode: r.code || undefined,
         episodeCodeMap,
+        iptvDurationSec: r.durationSec || undefined,
+        episodeDurationMap,
+        expectedEpisodeCount: r.singleEpNum ? 1 : undefined,
         fromExcel: true,
         mode: isUrl ? 'url' : isMatch ? 'match' : 'search',
         episodeFilter: r.singleEpNum ? String(r.singleEpNum) : r.episodeRaw,
@@ -315,7 +334,9 @@ export function buildBatchEntriesFromExcel(
 
     const epNums: number[] = [];
     const episodeCodeMap: Record<number, string> = {};
+    const episodeDurationMap: Record<number, number> = {};
     let fallbackMediaCode = '';
+    let fallbackIptvDurationSec: number | undefined;
     const extraFilters: string[] = [];
 
     for (const r of grp.rows) {
@@ -324,16 +345,27 @@ export function buildBatchEntriesFromExcel(
         if (r.code) {
           episodeCodeMap[r.singleEpNum] = r.code;
         }
+        if (r.durationSec) {
+          episodeDurationMap[r.singleEpNum] = r.durationSec;
+        }
       } else {
         if (r.episodeRaw) extraFilters.push(r.episodeRaw);
         if (r.code && !fallbackMediaCode) fallbackMediaCode = r.code;
+        if (r.durationSec && !fallbackIptvDurationSec) fallbackIptvDurationSec = r.durationSec;
       }
     }
 
-    // If only 1 row had a code, also keep it as mediaCode for display
+    // If only 1 row had a code/duration, also keep it at series level for display & fallback
     if (!fallbackMediaCode && grp.rows.length === 1 && first.code) {
       fallbackMediaCode = first.code;
     }
+    if (!fallbackIptvDurationSec && grp.rows.length === 1 && first.durationSec) {
+      fallbackIptvDurationSec = first.durationSec;
+    }
+
+    const uniqueEpNums = Array.from(new Set(epNums));
+    const expectedEpisodeCount =
+      uniqueEpNums.length > 0 && extraFilters.length === 0 ? uniqueEpNums.length : undefined;
 
     const compactRange = compactEpisodeNumbers(epNums);
     const episodeFilter = [compactRange, ...extraFilters].filter(Boolean).join(',');
@@ -347,6 +379,10 @@ export function buildBatchEntriesFromExcel(
       queryTitle: grp.title,
       mediaCode: fallbackMediaCode || undefined,
       episodeCodeMap: Object.keys(episodeCodeMap).length > 0 ? episodeCodeMap : undefined,
+      iptvDurationSec: fallbackIptvDurationSec,
+      episodeDurationMap:
+        Object.keys(episodeDurationMap).length > 0 ? episodeDurationMap : undefined,
+      expectedEpisodeCount,
       fromExcel: true,
       mode: isUrl ? 'url' : isMatch ? 'match' : 'search',
       episodeFilter,
@@ -390,15 +426,15 @@ export function extractEpisodeNumber(ep: EpisodeItem, fallback1Based: number): n
  */
 export function createIptvExcelTemplateBlob(): Blob {
   const rows = [
-    ['code', '片名', '集数', '指定平台(可选)'],
-    ['IPTV_2025_000101', '庆余年 第二季', '1', '腾讯视频'],
-    ['IPTV_2025_000102', '庆余年 第二季', '2', '腾讯视频'],
-    ['IPTV_2025_000103', '庆余年 第二季', '3', '腾讯视频'],
-    ['IPTV_2025_000201', '葬送的芙莉莲', '1-5', ''],
-    ['IPTV_2025_000301', '赴山海', '1', '爱奇艺'],
+    ['code', '片名', '集数', '指定平台(可选)', 'IPTV片长(可选)'],
+    ['IPTV_2025_000101', '庆余年 第二季', '1', '腾讯视频', '45:20'],
+    ['IPTV_2025_000102', '庆余年 第二季', '2', '腾讯视频', '44:15'],
+    ['IPTV_2025_000103', '庆余年 第二季', '3', '腾讯视频', '45:10'],
+    ['IPTV_2025_000201', '葬送的芙莉莲', '1-5', '', '24:00'],
+    ['IPTV_2025_000301', '赴山海', '1', '爱奇艺', '45:00'],
   ];
   const ws = XLSX.utils.aoa_to_sheet(rows);
-  ws['!cols'] = [{ wch: 22 }, { wch: 24 }, { wch: 12 }, { wch: 16 }];
+  ws['!cols'] = [{ wch: 22 }, { wch: 24 }, { wch: 12 }, { wch: 16 }, { wch: 16 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'IPTV媒资清单');
   const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
