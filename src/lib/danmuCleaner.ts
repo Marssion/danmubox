@@ -26,9 +26,13 @@ import {
   formatSeconds,
   serializeToIptvRawV1,
 } from './danmuFormats';
+import {
+  isOfflineHtmlRuntime,
+  markNoBackendRuntime,
+} from './runtimeMode';
 
 // ============================================================
-// AI Proxy Client Helpers (/api/ai-proxy/*)
+// AI Proxy Client Helpers (/api/ai-proxy/* + Offline HTML Direct Fetch)
 // ============================================================
 
 export interface AiProxyStatus {
@@ -40,12 +44,77 @@ export interface AiProxyStatus {
   serverEmbeddingModel: string;
 }
 
-export async function getAiProxyStatus(): Promise<AiProxyStatus> {
-  const res = await fetch('/api/ai-proxy/status');
-  if (!res.ok) {
-    throw new Error(`无法获取 AI 代理状态 (HTTP ${res.status})`);
+const OFFLINE_AI_PROXY_STATUS: AiProxyStatus = {
+  hasServerLlmKey: false,
+  hasServerEmbeddingKey: false,
+  serverBaseUrl: '',
+  serverModel: '',
+  serverEmbeddingBaseUrl: '',
+  serverEmbeddingModel: '',
+};
+
+function buildDirectAiEndpoint(baseUrl: string, suffix: string): string {
+  const clean = (baseUrl || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(chat\/completions|models|embeddings)$/i, '');
+  if (!clean) {
+    throw new Error('请先在设置中填写 AI 接口 Base URL');
   }
-  return (await res.json()) as AiProxyStatus;
+  return `${clean}${suffix}`;
+}
+
+function buildDirectAiHeaders(apiKey?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const key = (apiKey || '').trim();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
+}
+
+function extractDirectChatContent(choice: unknown): string {
+  if (!choice || typeof choice !== 'object') return '';
+  const msg = (choice as { message?: { content?: unknown; reasoning_content?: unknown } })
+    .message;
+  if (!msg) return '';
+  if (typeof msg.content === 'string') {
+    return msg.content || (typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '');
+  }
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+}
+
+export async function getAiProxyStatus(): Promise<AiProxyStatus> {
+  if (isOfflineHtmlRuntime()) {
+    return { ...OFFLINE_AI_PROXY_STATUS };
+  }
+  try {
+    const res = await fetch('/api/ai-proxy/status');
+    if (res.status === 404 || res.status === 405) {
+      markNoBackendRuntime();
+      return { ...OFFLINE_AI_PROXY_STATUS };
+    }
+    if (!res.ok) {
+      throw new Error(`无法获取 AI 代理状态 (HTTP ${res.status})`);
+    }
+    return (await res.json()) as AiProxyStatus;
+  } catch (err) {
+    if (isOfflineHtmlRuntime()) return { ...OFFLINE_AI_PROXY_STATUS };
+    throw err;
+  }
 }
 
 /**
@@ -58,6 +127,7 @@ export async function lookupMediaMetadata(
   signal?: AbortSignal,
   forceRefresh = false
 ): Promise<MediaLookupProfile | null> {
+  if (isOfflineHtmlRuntime()) return null;
   const cleanTitle = (title || '').trim();
   if (!cleanTitle) return null;
   try {
@@ -614,11 +684,66 @@ export async function fetchAiModels(
   baseUrl: string,
   apiKey?: string
 ): Promise<{ models: string[]; latencyMs: number }> {
-  const res = await fetch('/api/ai-proxy/models', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ baseUrl, apiKey }),
-  });
+  const runDirect = async () => {
+    const url = buildDirectAiEndpoint(baseUrl, '/models');
+    const started = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        headers: apiKey?.trim()
+          ? { Authorization: `Bearer ${apiKey.trim()}` }
+          : undefined,
+      });
+    } catch {
+      throw new Error(
+        `离线 HTML 浏览器直连 ${url} 失败：请检查网络或确认该 AI 服务商允许浏览器 CORS 跨域（如禁用跨域请改用 Mac/Win 桌面客户端）。`
+      );
+    }
+    const latencyMs = Date.now() - started;
+    const text = await res.text();
+    let parsed: { data?: Array<{ id?: string }>; error?: { message?: string } | string } = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error?.message || `获取模型列表失败 (HTTP ${res.status})`;
+      throw new Error(errMsg);
+    }
+    const models = Array.isArray(parsed.data)
+      ? parsed.data
+          .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+          .filter(Boolean)
+      : [];
+    return { models, latencyMs };
+  };
+
+  if (isOfflineHtmlRuntime()) {
+    return runDirect();
+  }
+
+  let res: Response;
+  try {
+    res = await fetch('/api/ai-proxy/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl, apiKey }),
+    });
+  } catch {
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
+  if (res.status === 404 || res.status === 405) {
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
   const data = (await res.json()) as {
     models?: string[];
     latencyMs?: number;
@@ -638,11 +763,69 @@ export async function testAiConnection(
   apiKey: string | undefined,
   model: string
 ): Promise<{ ok: boolean; reply: string; latencyMs: number }> {
-  const res = await fetch('/api/ai-proxy/test', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ baseUrl, apiKey, model }),
-  });
+  const runDirect = async () => {
+    const url = buildDirectAiEndpoint(baseUrl, '/chat/completions');
+    const started = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: buildDirectAiHeaders(apiKey),
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          temperature: 0,
+          max_tokens: 16,
+        }),
+      });
+    } catch {
+      throw new Error(
+        `离线 HTML 浏览器直连 ${url} 失败：请检查网络、API Key 或确认服务商允许浏览器 CORS 跨域（如 DeepSeek / OpenAI / OpenRouter），或改用 Mac/Win 桌面客户端。`
+      );
+    }
+    const latencyMs = Date.now() - started;
+    const text = await res.text();
+    let parsed: {
+      choices?: unknown[];
+      error?: { message?: string } | string;
+    } = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error?.message || `连接模型失败 (HTTP ${res.status})`;
+      throw new Error(errMsg);
+    }
+    const reply = extractDirectChatContent(parsed.choices?.[0]).trim() || 'OK';
+    return { ok: true, reply, latencyMs };
+  };
+
+  if (isOfflineHtmlRuntime()) {
+    return runDirect();
+  }
+
+  let res: Response;
+  try {
+    res = await fetch('/api/ai-proxy/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl, apiKey, model }),
+    });
+  } catch {
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
+  if (res.status === 404 || res.status === 405) {
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
   const data = (await res.json()) as {
     ok?: boolean;
     reply?: string;
@@ -691,20 +874,100 @@ async function callAiChat(
     timeoutController.abort();
   }, timeoutMs);
 
+  const runDirect = async (): Promise<ChatCallResult> => {
+    const url = buildDirectAiEndpoint(aiConfig.baseUrl, '/chat/completions');
+    const started = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: buildDirectAiHeaders(aiConfig.apiKey),
+        body: JSON.stringify({
+          model: aiConfig.model,
+          messages,
+          temperature: options.temperature ?? aiConfig.temperature ?? 0.7,
+          max_tokens: options.maxTokens ?? 2400,
+        }),
+        signal: timeoutController.signal,
+      });
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw e;
+      throw new Error(
+        `离线 HTML 浏览器直连 AI 接口 (${url}) 失败，请检查网络或确认该接口支持浏览器 CORS 跨域`
+      );
+    }
+    const latencyMs = Date.now() - started;
+    const text = await res.text();
+    let parsed: {
+      choices?: unknown[];
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_cache_hit_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
+      error?: { message?: string } | string;
+    } = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error?.message || `LLM 请求失败 (HTTP ${res.status})`;
+      const err = new Error(errMsg);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
+    }
+    return {
+      content: extractDirectChatContent(parsed.choices?.[0]),
+      usage: {
+        promptTokens: Number(parsed.usage?.prompt_tokens || 0),
+        completionTokens: Number(parsed.usage?.completion_tokens || 0),
+        cachedTokens: Number(
+          parsed.usage?.prompt_tokens_details?.cached_tokens ??
+            parsed.usage?.prompt_cache_hit_tokens ??
+            0
+        ),
+      },
+      latencyMs,
+    };
+  };
+
   try {
-    const res = await fetch('/api/ai-proxy/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        baseUrl: aiConfig.baseUrl,
-        apiKey: aiConfig.apiKey,
-        model: aiConfig.model,
-        messages,
-        temperature: options.temperature ?? aiConfig.temperature ?? 0.7,
-        maxTokens: options.maxTokens ?? 2400,
-      }),
-      signal: timeoutController.signal,
-    });
+    if (isOfflineHtmlRuntime()) {
+      return await runDirect();
+    }
+
+    let res: Response;
+    try {
+      res = await fetch('/api/ai-proxy/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: aiConfig.baseUrl,
+          apiKey: aiConfig.apiKey,
+          model: aiConfig.model,
+          messages,
+          temperature: options.temperature ?? aiConfig.temperature ?? 0.7,
+          maxTokens: options.maxTokens ?? 2400,
+        }),
+        signal: timeoutController.signal,
+      });
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw e;
+      markNoBackendRuntime();
+      return await runDirect();
+    }
+
+    if (res.status === 404 || res.status === 405) {
+      markNoBackendRuntime();
+      return await runDirect();
+    }
+
     const data = (await res.json()) as Partial<ChatCallResult> & {
       error?: string;
       status?: number;
@@ -743,17 +1006,76 @@ async function callAiEmbeddings(
   input: string[],
   signal?: AbortSignal
 ): Promise<{ embeddings: number[][]; tokens: number }> {
-  const res = await fetch('/api/ai-proxy/embeddings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      baseUrl: aiConfig.embeddingBaseUrl || aiConfig.baseUrl,
-      apiKey: aiConfig.embeddingApiKey || aiConfig.apiKey,
-      model: aiConfig.embeddingModel,
-      input,
-    }),
-    signal,
-  });
+  const runDirect = async () => {
+    const url = buildDirectAiEndpoint(
+      aiConfig.embeddingBaseUrl || aiConfig.baseUrl,
+      '/embeddings'
+    );
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: buildDirectAiHeaders(aiConfig.embeddingApiKey || aiConfig.apiKey),
+        body: JSON.stringify({
+          model: aiConfig.embeddingModel,
+          input,
+        }),
+        signal,
+      });
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') throw e;
+      throw new Error(`离线 HTML 浏览器直连向量接口 (${url}) 失败`);
+    }
+    const parsed = (await res.json()) as {
+      data?: Array<{ embedding?: number[]; index?: number }>;
+      usage?: { total_tokens?: number };
+      error?: { message?: string } | string;
+    };
+    if (!res.ok || !Array.isArray(parsed.data)) {
+      const errMsg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error?.message || `向量接口请求失败 (HTTP ${res.status})`;
+      throw new Error(errMsg);
+    }
+    const sorted = parsed.data
+      .slice()
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+      .map((item) => item.embedding || []);
+    return {
+      embeddings: sorted,
+      tokens: Number(parsed.usage?.total_tokens || 0),
+    };
+  };
+
+  if (isOfflineHtmlRuntime()) {
+    return runDirect();
+  }
+
+  let res: Response;
+  try {
+    res = await fetch('/api/ai-proxy/embeddings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: aiConfig.embeddingBaseUrl || aiConfig.baseUrl,
+        apiKey: aiConfig.embeddingApiKey || aiConfig.apiKey,
+        model: aiConfig.embeddingModel,
+        input,
+      }),
+      signal,
+    });
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e;
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
+  if (res.status === 404 || res.status === 405) {
+    markNoBackendRuntime();
+    return runDirect();
+  }
+
   const data = (await res.json()) as {
     embeddings?: number[][];
     tokens?: number;

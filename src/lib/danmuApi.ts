@@ -23,6 +23,11 @@ import {
 } from './danmuFormats';
 import type { IptvSerializeMetaInput } from './danmuFormats';
 import { DEFAULT_SETTINGS } from './storage';
+import {
+  isLocalLoopbackUrl,
+  isOfflineHtmlRuntime,
+  markNoBackendRuntime,
+} from './runtimeMode';
 
 interface ProxyRequestOptions {
   profile: ServerProfile;
@@ -93,22 +98,107 @@ export function buildDirectApiUrl(
   return qs ? `${full}?${qs}` : full;
 }
 
-async function proxyFetchRaw(options: ProxyRequestOptions): Promise<Response> {
-  const res = await fetch('/api/danmu-proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      baseUrl: options.profile.baseUrl,
-      token: options.profile.token,
-      adminToken: options.profile.adminToken,
-      useAdminToken: options.useAdminToken,
-      path: options.path,
-      method: options.method || 'GET',
-      query: options.query,
-      body: options.body,
-      responseType: options.responseType || 'auto',
-    }),
-  });
+interface ProxyRawResponse {
+  res: Response;
+  latencyMs: number;
+  upstreamUrl: string;
+}
+
+async function directFetchRaw(options: ProxyRequestOptions): Promise<ProxyRawResponse> {
+  const effectiveProfile: ServerProfile =
+    options.useAdminToken && options.profile.adminToken?.trim()
+      ? { ...options.profile, token: options.profile.adminToken.trim() }
+      : options.profile;
+
+  const directUrl = buildDirectApiUrl(effectiveProfile, options.path, options.query);
+  const method = options.method || 'GET';
+  const headers: Record<string, string> = {};
+  let body: string | undefined;
+
+  if (options.body !== undefined && method !== 'GET') {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(directUrl, {
+      method,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      body,
+    });
+  } catch {
+    if (isLocalLoopbackUrl(options.profile.baseUrl)) {
+      throw new Error(
+        `单文件离线 HTML 不含内置弹幕服务端，无法连接本机 ${options.profile.baseUrl}。请在「设置」配置外部公网弹幕 API 地址（如已部署的 danmu_api），或使用 Mac / Windows 桌面客户端。`
+      );
+    }
+    throw new Error(
+      `浏览器直连 ${directUrl} 失败：请确认该弹幕服务器可访问且已开启跨域（Access-Control-Allow-Origin: *）；如服务端禁用跨域，请改用 Mac / Windows 桌面客户端。`
+    );
+  }
+
+  const latencyMs = Date.now() - started;
+  if (!res.ok) {
+    let errText = `请求失败 (HTTP ${res.status})`;
+    try {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const json = await res.json();
+        errText = json.error || json.errorMessage || json.message || errText;
+      } else {
+        const txt = await res.text();
+        if (txt.trim().startsWith('<')) {
+          errText = `接口返回了 HTML 页面 (HTTP ${res.status})，请检查服务器地址和 Token 是否正确（请求地址：${directUrl}）`;
+        } else if (txt) {
+          errText = txt.slice(0, 240);
+        }
+      }
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(errText);
+  }
+
+  return { res, latencyMs, upstreamUrl: directUrl };
+}
+
+async function proxyFetchRaw(options: ProxyRequestOptions): Promise<ProxyRawResponse> {
+  if (isOfflineHtmlRuntime()) {
+    return directFetchRaw(options);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch('/api/danmu-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: options.profile.baseUrl,
+        token: options.profile.token,
+        adminToken: options.profile.adminToken,
+        useAdminToken: options.useAdminToken,
+        path: options.path,
+        method: options.method || 'GET',
+        query: options.query,
+        body: options.body,
+        responseType: options.responseType || 'auto',
+      }),
+    });
+  } catch {
+    markNoBackendRuntime();
+    return directFetchRaw(options);
+  }
+
+  // If served on a static host where /api/danmu-proxy does not exist, switch to direct mode automatically
+  if (res.status === 404 || res.status === 405) {
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) {
+      markNoBackendRuntime();
+      return directFetchRaw(options);
+    }
+  }
 
   if (!res.ok) {
     const upstreamUrl = res.headers.get('X-Upstream-Url') || '';
@@ -132,16 +222,18 @@ async function proxyFetchRaw(options: ProxyRequestOptions): Promise<Response> {
     throw new Error(errText);
   }
 
-  return res;
+  return {
+    res,
+    latencyMs: Number(res.headers.get('X-Proxy-Latency-Ms') || 0),
+    upstreamUrl: res.headers.get('X-Upstream-Url') || '',
+  };
 }
 
 async function proxyFetchJson<T>(options: ProxyRequestOptions): Promise<{
   data: T;
   latencyMs: number;
 }> {
-  const res = await proxyFetchRaw(options);
-  const latencyMs = Number(res.headers.get('X-Proxy-Latency-Ms') || 0);
-  const upstreamUrl = res.headers.get('X-Upstream-Url') || '';
+  const { res, latencyMs, upstreamUrl } = await proxyFetchRaw(options);
   const text = await res.text();
   try {
     const data = JSON.parse(text) as T;
@@ -162,9 +254,10 @@ async function proxyFetchJson<T>(options: ProxyRequestOptions): Promise<{
 async function proxyFetchText(
   options: ProxyRequestOptions
 ): Promise<ProxyTextResult> {
-  const res = await proxyFetchRaw({ ...options, responseType: 'text' });
-  const latencyMs = Number(res.headers.get('X-Proxy-Latency-Ms') || 0);
-  const upstreamUrl = res.headers.get('X-Upstream-Url') || '';
+  const { res, latencyMs, upstreamUrl } = await proxyFetchRaw({
+    ...options,
+    responseType: 'text',
+  });
   const contentType =
     res.headers.get('X-Upstream-Content-Type') ||
     res.headers.get('content-type') ||
@@ -181,10 +274,14 @@ async function proxyFetchText(
 async function proxyFetchBinary(
   options: ProxyRequestOptions
 ): Promise<ProxyBinaryResult> {
-  const res = await proxyFetchRaw({ ...options, responseType: 'binary' });
-  const latencyMs = Number(res.headers.get('X-Proxy-Latency-Ms') || 0);
+  const { res, latencyMs } = await proxyFetchRaw({
+    ...options,
+    responseType: 'binary',
+  });
   const contentType =
-    res.headers.get('X-Upstream-Content-Type') || 'application/octet-stream';
+    res.headers.get('X-Upstream-Content-Type') ||
+    res.headers.get('content-type') ||
+    'application/octet-stream';
   const blob = await res.blob();
   return { blob, contentType, latencyMs, status: res.status };
 }
@@ -203,27 +300,67 @@ export interface EmbeddedApiStatus {
   logsTail?: string[];
 }
 
+function buildOfflineEmbeddedStatus(): EmbeddedApiStatus {
+  return {
+    ready: false,
+    starting: false,
+    baseUrl: 'http://127.0.0.1:9321',
+    token: '87654321',
+    adminToken: '87654321',
+    port: 9321,
+    mode: 'unavailable',
+    latencyMs: null,
+    sourceOrder: '',
+    error:
+      '当前为单文件离线 HTML 模式（不含内置弹幕服务端）。请在「设置」填写外部弹幕 API 地址与 AI Key 即可直连使用；如需内置服务端请使用 Mac / Windows 桌面客户端。',
+  };
+}
+
 export async function getEmbeddedApiStatus(): Promise<EmbeddedApiStatus> {
-  const res = await fetch('/api/embedded-status');
-  if (!res.ok) {
-    throw new Error(`无法获取内置 API 状态 (HTTP ${res.status})`);
+  if (isOfflineHtmlRuntime()) {
+    return buildOfflineEmbeddedStatus();
   }
-  return (await res.json()) as EmbeddedApiStatus;
+  try {
+    const res = await fetch('/api/embedded-status');
+    if (res.status === 404 || res.status === 405) {
+      markNoBackendRuntime();
+      return buildOfflineEmbeddedStatus();
+    }
+    if (!res.ok) {
+      throw new Error(`无法获取内置 API 状态 (HTTP ${res.status})`);
+    }
+    return (await res.json()) as EmbeddedApiStatus;
+  } catch (err) {
+    if (isOfflineHtmlRuntime()) return buildOfflineEmbeddedStatus();
+    throw err;
+  }
 }
 
 export async function ensureEmbeddedApi(options?: {
   sourceOrder?: string;
   forceRestart?: boolean;
 }): Promise<EmbeddedApiStatus> {
-  const res = await fetch('/api/embedded-ensure', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(options || {}),
-  });
-  if (!res.ok) {
-    throw new Error(`启动内置 Danmu API 失败 (HTTP ${res.status})`);
+  if (isOfflineHtmlRuntime()) {
+    return buildOfflineEmbeddedStatus();
   }
-  return (await res.json()) as EmbeddedApiStatus;
+  try {
+    const res = await fetch('/api/embedded-ensure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options || {}),
+    });
+    if (res.status === 404 || res.status === 405) {
+      markNoBackendRuntime();
+      return buildOfflineEmbeddedStatus();
+    }
+    if (!res.ok) {
+      throw new Error(`启动内置 Danmu API 失败 (HTTP ${res.status})`);
+    }
+    return (await res.json()) as EmbeddedApiStatus;
+  } catch (err) {
+    if (isOfflineHtmlRuntime()) return buildOfflineEmbeddedStatus();
+    throw err;
+  }
 }
 
 // --- Connection Check ---
@@ -960,23 +1097,51 @@ export async function uploadLocalDanmuFile(
     episode?: string;
   }
 ): Promise<{ data: unknown; latencyMs: number }> {
-  const form = new FormData();
-  form.append('baseUrl', profile.baseUrl);
-  form.append('token', profile.token);
-  if (profile.adminToken) form.append('adminToken', profile.adminToken);
-  form.append('file', params.file);
-  form.append('title', params.title);
-  if (params.year) form.append('year', params.year);
-  form.append('type', params.type);
-  if (params.season) form.append('season', params.season);
-  if (params.episode) form.append('episode', params.episode);
+  const started = Date.now();
+  let res: Response;
 
-  const res = await fetch('/api/danmu-upload', {
-    method: 'POST',
-    body: form,
-  });
+  if (isOfflineHtmlRuntime()) {
+    const adminProfile: ServerProfile = profile.adminToken?.trim()
+      ? { ...profile, token: profile.adminToken.trim() }
+      : profile;
+    const directUrl = buildDirectApiUrl(adminProfile, '/api/v2/local-danmu/upload');
+    const directForm = new FormData();
+    directForm.append('file', params.file);
+    directForm.append('title', params.title);
+    if (params.year) directForm.append('year', params.year);
+    directForm.append('type', params.type);
+    if (params.season) directForm.append('season', params.season);
+    if (params.episode) directForm.append('episode', params.episode);
+    try {
+      res = await fetch(directUrl, {
+        method: 'POST',
+        body: directForm,
+      });
+    } catch {
+      throw new Error(
+        `离线 HTML 直连上传 ${directUrl} 失败，请检查服务器地址及跨域（CORS）设置。`
+      );
+    }
+  } else {
+    const form = new FormData();
+    form.append('baseUrl', profile.baseUrl);
+    form.append('token', profile.token);
+    if (profile.adminToken) form.append('adminToken', profile.adminToken);
+    form.append('file', params.file);
+    form.append('title', params.title);
+    if (params.year) form.append('year', params.year);
+    form.append('type', params.type);
+    if (params.season) form.append('season', params.season);
+    if (params.episode) form.append('episode', params.episode);
 
-  const latencyMs = Number(res.headers.get('X-Proxy-Latency-Ms') || 0);
+    res = await fetch('/api/danmu-upload', {
+      method: 'POST',
+      body: form,
+    });
+  }
+
+  const latencyMs =
+    Number(res.headers.get('X-Proxy-Latency-Ms') || 0) || Date.now() - started;
   const text = await res.text();
   if (!res.ok) {
     let msg = `上传失败 (HTTP ${res.status})`;

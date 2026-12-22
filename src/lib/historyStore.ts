@@ -11,6 +11,7 @@ import {
   saveCleaningHistory,
   saveDownloadHistory,
 } from './storage';
+import { isOfflineHtmlRuntime } from './runtimeMode';
 
 export type HistoryPersistenceMode = 'disk' | 'indexeddb';
 
@@ -211,6 +212,7 @@ interface ServerHistoryStateResponse {
 }
 
 async function fetchServerHistoryState(): Promise<ServerHistoryStateResponse | null> {
+  if (isOfflineHtmlRuntime()) return null;
   try {
     const resp = await fetch('/api/history/state', { cache: 'no-store' });
     if (!resp.ok) return null;
@@ -227,6 +229,7 @@ async function migrateToServer(payload: {
   cleaning: CleaningHistoryRecord[];
   reports: Record<string, CleaningRunReport>;
 }): Promise<ServerHistoryStateResponse | null> {
+  if (isOfflineHtmlRuntime()) return null;
   try {
     const resp = await fetch('/api/history/migrate', {
       method: 'POST',
@@ -366,6 +369,7 @@ export async function persistDownloadHistory(
   // Keep lightweight mirror in IndexedDB & localStorage (latest 150) + durable copy on disk
   saveDownloadHistory(capped);
   await idbPut(META_STORE, 'downloads', capped);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch('/api/history/downloads', {
       method: 'PUT',
@@ -383,6 +387,7 @@ export async function deletePersistentDownloadRecord(
 ): Promise<void> {
   saveDownloadHistory(nextItems);
   await idbPut(META_STORE, 'downloads', nextItems);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch(`/api/history/downloads/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -395,6 +400,7 @@ export async function deletePersistentDownloadRecord(
 export async function clearPersistentDownloadHistory(): Promise<void> {
   saveDownloadHistory([]);
   await idbPut(META_STORE, 'downloads', []);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch('/api/history/downloads', { method: 'DELETE' });
   } catch {
@@ -413,6 +419,7 @@ export async function persistCleaningRecordAndReport(
     idbPut(META_STORE, 'cleaning', capped),
     idbPut(REPORTS_STORE, report.runId, report),
   ]);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch('/api/history/cleaning', {
       method: 'POST',
@@ -431,24 +438,26 @@ export async function loadFullCleaningReport(
   const inMem = memoryCache.get(runId);
   if (inMem) return inMem;
 
-  // 1. Try durable server disk first
-  try {
-    const resp = await fetch(
-      `/api/history/reports/${encodeURIComponent(runId)}`,
-      { cache: 'no-store' }
-    );
-    if (resp.ok) {
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        report?: CleaningRunReport;
-      };
-      if (data?.ok && data.report) {
-        memoryCache.set(runId, data.report);
-        return data.report;
+  // 1. Try durable server disk first (skipped in standalone offline HTML mode)
+  if (!isOfflineHtmlRuntime()) {
+    try {
+      const resp = await fetch(
+        `/api/history/reports/${encodeURIComponent(runId)}`,
+        { cache: 'no-store' }
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          report?: CleaningRunReport;
+        };
+        if (data?.ok && data.report) {
+          memoryCache.set(runId, data.report);
+          return data.report;
+        }
       }
+    } catch {
+      // fall through to IndexedDB
     }
-  } catch {
-    // fall through to IndexedDB
   }
 
   // 2. Try IndexedDB mirror
@@ -477,6 +486,7 @@ export async function deletePersistentCleaningRecord(
     idbPut(META_STORE, 'cleaning', nextSummaries),
     idbDelete(REPORTS_STORE, runId),
   ]);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch(`/api/history/cleaning/${encodeURIComponent(runId)}`, {
       method: 'DELETE',
@@ -493,6 +503,7 @@ export async function clearPersistentCleaningHistory(): Promise<void> {
     idbPut(META_STORE, 'cleaning', []),
     idbClear(REPORTS_STORE),
   ]);
+  if (isOfflineHtmlRuntime()) return;
   try {
     await fetch('/api/history/cleaning', { method: 'DELETE' });
   } catch {

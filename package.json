@@ -11,8 +11,8 @@
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs",
     "build:offline": "node scripts/build-offline-html.mjs",
-    "dist:mac": "npm run build && npm run build:server && electron-builder --mac --arm64 --x64 --config electron-builder.yml",
-    "dist:win": "npm run build && npm run build:server && electron-builder --win --x64 --config electron-builder.yml",
+    "dist:mac": "npm run build && npm run build:server && electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish never",
+    "dist:win": "npm run build && npm run build:server && electron-builder --win --x64 --config electron-builder.yml --publish never",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-offline-tmp release release-offline server.js server.mjs",
     "lint": "tsc --noEmit"

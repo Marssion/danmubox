@@ -8,6 +8,7 @@ directories:
 # Keep runtime unpacked so ELECTRON_RUN_AS_NODE can execute server.mjs & danmu_api/server.js cleanly
 asar: false
 compression: maximum
+publish: null
 
 files:
   - electron/main.cjs
