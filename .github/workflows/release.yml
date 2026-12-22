@@ -243,8 +243,23 @@ jobs:
       # Configure Repository Variable `PUBLIC_RELEASE_REPO` (e.g. `yourname/DanmuBox-Release`)
       # and Repository Secret `RELEASE_REPO_TOKEN` (Fine-grained PAT with Contents: Read & Write on the public release repo).
       # If not set, falls back cleanly to releasing in the current repository.
+      - name: Resolve release target
+        id: target
+        shell: bash
+        env:
+          PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
+          RELEASE_REPO_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+        run: |
+          if [ -n "$PUBLIC_RELEASE_REPO" ] && [ -n "$RELEASE_REPO_TOKEN" ]; then
+            echo "use_public_repo=true" >> "$GITHUB_OUTPUT"
+            echo "Publishing release to public repo: $PUBLIC_RELEASE_REPO"
+          else
+            echo "use_public_repo=false" >> "$GITHUB_OUTPUT"
+            echo "Publishing release to current repo: ${{ github.repository }}"
+          fi
+
       - name: Publish to Public Release Repo (Closed-Source Mode)
-        if: vars.PUBLIC_RELEASE_REPO != '' && secrets.RELEASE_REPO_TOKEN != ''
+        if: steps.target.outputs.use_public_repo == 'true'
         uses: softprops/action-gh-release@v2
         with:
           repository: ${{ vars.PUBLIC_RELEASE_REPO }}
@@ -257,7 +272,7 @@ jobs:
           files: release-assets/*
 
       - name: Publish to Current Repo (Default Mode)
-        if: vars.PUBLIC_RELEASE_REPO == '' || secrets.RELEASE_REPO_TOKEN == ''
+        if: steps.target.outputs.use_public_repo != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
