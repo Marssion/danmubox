@@ -36,6 +36,8 @@ import type {
   VerifiedMediaContext,
 } from '../types/danmu';
 import {
+  buildMd5SumsText,
+  computeTextMd5,
   convertToAss,
   formatSeconds,
   IPTV_DANMU_RAW_FORMAT,
@@ -43,7 +45,9 @@ import {
   sanitizeFileName,
   serializeToBiliXml,
   triggerBrowserDownload,
+  validateIptvRawV1Json,
 } from '../lib/danmuFormats';
+import { IptvValidationModal } from './IptvValidationModal';
 import {
   clearCleaningCheckpoint,
   computeAutoPerEventCaps,
@@ -209,6 +213,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
   const [auditFilter, setAuditFilter] = useState<
     'all' | 'preclean' | 'platform_term' | 'iptv_noncompliant' | 'stage4_gate' | 'stage5_llm_audit'
   >('all');
+  const [validationAlert, setValidationAlert] = useState<{
+    title: string;
+    errors: string[];
+  } | null>(null);
 
   const { aiConfig, cleaningConfig } = settings;
   const customGenreTags = cleaningConfig.customGenreTags || [];
@@ -864,23 +872,63 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       onNotify('请先勾选至少一个已清洗完成的任务再批量导出', 'info');
       return;
     }
-    setBatchExporting(true);
-    try {
-      const zip = new JSZip();
+
+    // Strict pre-export validation for every IPTV raw v1 JSON before creating ZIP
+    if (batchExportFormat === 'iptv-raw-v1') {
+      const allErrors: string[] = [];
       for (const task of doneTasks) {
         const rep = task.report!;
         const stem = sanitizeFileName(`${rep.title}_${rep.episode}_cleaned`);
-        const folder =
+        const check = validateIptvRawV1Json(rep.outputIptvJson, {
+          videoDuration: rep.episodeDurationSec,
+          fileName: `${stem}.json`,
+        });
+        if (!check.ok) {
+          allErrors.push(...check.errors);
+        }
+      }
+      if (allErrors.length > 0) {
+        setValidationAlert({
+          title: `批量打包校验失败（共 ${allErrors.length} 处异常），已阻止导出坏包`,
+          errors: allErrors,
+        });
+        onNotify(`导出前严格校验发现 ${allErrors.length} 处异常，已阻止打包`, 'error');
+        return;
+      }
+    }
+
+    setBatchExporting(true);
+    try {
+      const zip = new JSZip();
+      const md5Entries: Array<{ path: string; md5: string }> = [];
+      const addTextFile = (
+        folder: JSZip,
+        subDir: string,
+        fileName: string,
+        content: string
+      ) => {
+        folder.file(fileName, content);
+        const relPath = subDir ? `${subDir}/${fileName}` : fileName;
+        md5Entries.push({ path: relPath, md5: computeTextMd5(content) });
+      };
+
+      for (const task of doneTasks) {
+        const rep = task.report!;
+        const stem = sanitizeFileName(`${rep.title}_${rep.episode}_cleaned`);
+        const subDir =
           settings.zipSubfolders && doneTasks.length > 1
-            ? zip.folder(sanitizeFileName(rep.title || '未命名作品')) || zip
-            : zip;
+            ? sanitizeFileName(rep.title || '未命名作品')
+            : '';
+        const folder = subDir ? zip.folder(subDir) || zip : zip;
 
         if (batchExportFormat === 'iptv-raw-v1') {
-          folder.file(`${stem}.json`, rep.outputIptvJson);
+          addTextFile(folder, subDir, `${stem}.json`, rep.outputIptvJson);
         } else if (batchExportFormat === 'xml') {
-          folder.file(`${stem}.xml`, serializeToBiliXml(rep.outputItems));
+          addTextFile(folder, subDir, `${stem}.xml`, serializeToBiliXml(rep.outputItems));
         } else if (batchExportFormat === 'ass') {
-          folder.file(
+          addTextFile(
+            folder,
+            subDir,
             `${stem}.ass`,
             convertToAss(rep.outputItems, settings.assConfig, `${rep.title} - ${rep.episode}`)
           );
@@ -888,12 +936,16 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
         if (batchIncludeHtml) {
           const reportStem = sanitizeFileName(`${rep.title}_${rep.episode}_弹幕清洗审核报告`);
-          folder.file(`${reportStem}.html`, generateCleaningAuditHtml(rep));
+          addTextFile(folder, subDir, `${reportStem}.html`, generateCleaningAuditHtml(rep));
         }
         if (batchIncludeCsv) {
           const csvStem = sanitizeFileName(`${rep.title}_${rep.episode}_弹幕与审核明细`);
-          folder.file(`${csvStem}.csv`, exportEventMappingCsv(rep));
+          addTextFile(folder, subDir, `${csvStem}.csv`, exportEventMappingCsv(rep));
         }
+      }
+
+      if (md5Entries.length > 0) {
+        zip.file('md5sums.txt', buildMd5SumsText(md5Entries));
       }
 
       const blob = await zip.generateAsync({ type: 'blob' });
@@ -905,7 +957,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       const zipName = `DanmuBox_批量清洗成片_${dateStamp}_${doneTasks.length}集_${extLabel}.zip`;
       triggerBrowserDownload(blob, zipName, 'application/zip');
       onNotify(
-        `批量导出完成：已打包 ${doneTasks.length} 集清洗成片${batchIncludeHtml ? ' + HTML 审核报告' : ''}${batchIncludeCsv ? ' + 明细 CSV' : ''}（${zipName}）`,
+        `批量导出完成：已打包 ${doneTasks.length} 集清洗成片${batchIncludeHtml ? ' + HTML 审核报告' : ''}${batchIncludeCsv ? ' + 明细 CSV' : ''} + md5sums.txt（${zipName}）`,
         'success'
       );
     } catch (err) {
@@ -1121,12 +1173,25 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
   const handleExportIptvJson = () => {
     if (!report) return;
     const stem = sanitizeFileName(`${report.title}_${report.episode}_cleaned`);
+    const fileName = `${stem}.json`;
+    const check = validateIptvRawV1Json(report.outputIptvJson, {
+      videoDuration: report.episodeDurationSec,
+      fileName,
+    });
+    if (!check.ok) {
+      setValidationAlert({
+        title: `单集导出校验失败（${fileName}），已阻止导出`,
+        errors: check.errors,
+      });
+      onNotify(check.errors[0] || 'IPTV 终版校验未通过，已阻止导出', 'error');
+      return;
+    }
     triggerBrowserDownload(
       report.outputIptvJson,
-      `${stem}.json`,
+      fileName,
       'application/json;charset=utf-8'
     );
-    onNotify(`已导出 ${IPTV_DANMU_RAW_FORMAT} 成片：${stem}.json`, 'success');
+    onNotify(`已导出 ${IPTV_DANMU_RAW_FORMAT} 成片：${fileName}`, 'success');
   };
 
   const handleExportMappingCsv = () => {
@@ -3751,6 +3816,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           )}
         </div>
       </div>
+
+      {validationAlert && (
+        <IptvValidationModal
+          title={validationAlert.title}
+          errors={validationAlert.errors}
+          onClose={() => setValidationAlert(null)}
+        />
+      )}
     </div>
   );
 };

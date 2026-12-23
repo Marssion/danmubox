@@ -693,8 +693,7 @@ export function serializeToIptvRawV1(
   const selected = shouldSample
     ? uniformSampleSorted(cleaned, config.maxComments)
     : cleaned;
-  const saved = selected.length;
-  const sampled = saved < downloaded;
+  const sampled = selected.length < downloaded;
 
   // 3. Emit strictly { p, m } comments with 8-segment Bilibili-compatible p string
   const comments = selected.map((c) => {
@@ -704,6 +703,26 @@ export function serializeToIptvRawV1(
       : `${timeStr},${c.mode},25,${c.color},0,0,0,0`;
     return { p, m: c.text };
   });
+
+  // 3.5 Optionally prepend IPTV close-hint danmu on final export (avoid duplicate insertion)
+  if (
+    config.prependCloseHint === true &&
+    comments.length > 0 &&
+    !comments.slice(0, 3).some((c) => c.m.includes('弹幕已装填'))
+  ) {
+    const featureCount = comments.length;
+    const firstTime = selected[0]?.time ?? 0;
+    const hintTime =
+      firstTime >= 1.0 && (durationLimit === undefined || durationLimit >= 1.0)
+        ? 1.0
+        : 0.0;
+    comments.unshift({
+      p: `${hintTime.toFixed(decimals)},1,25,16777215,0,0,0,0`,
+      m: `【${featureCount} 条弹幕已装填，按菜单键或下键可关闭】`,
+    });
+  }
+
+  const saved = comments.length;
 
   const safeCode = typeof metaInput.code === 'string' ? metaInput.code.trim() : '';
   const safeTitle = (metaInput.title || '未命名作品').trim();
@@ -1423,3 +1442,167 @@ function md5ArrayBuffer(buffer: ArrayBuffer): string {
     )
     .join('');
 }
+
+/**
+ * Compute lowercase 32-char MD5 hex digest for binary data (ArrayBuffer / Uint8Array).
+ */
+export function computeBytesMd5(data: ArrayBuffer | Uint8Array): string {
+  if (data instanceof Uint8Array) {
+    const copy = data.buffer.slice(
+      data.byteOffset,
+      data.byteOffset + data.byteLength
+    );
+    return md5ArrayBuffer(copy as ArrayBuffer);
+  }
+  return md5ArrayBuffer(data);
+}
+
+/**
+ * Compute lowercase 32-char MD5 hex digest for a UTF-8 string.
+ */
+export function computeTextMd5(text: string): string {
+  const encoded = new TextEncoder().encode(text);
+  return computeBytesMd5(encoded);
+}
+
+/**
+ * Format standard md5sums.txt manifest (`<md5>  <filename>` per line).
+ */
+export function buildMd5SumsText(
+  entries: Array<{ path: string; md5: string }>
+): string {
+  if (entries.length === 0) return '';
+  return entries.map((e) => `${e.md5}  ${e.path}`).join('\n') + '\n';
+}
+
+export interface IptvValidationResult {
+  ok: boolean;
+  errors: string[];
+  commentCount: number;
+}
+
+/**
+ * Strict pre-export validator for `iptv-danmu-raw/v1` JSON files.
+ * Checks:
+ * 1. Valid JSON object with 4 required fields (`format`, `title`, `episode`, `comments`).
+ * 2. Every comment has `p` with strictly 8 comma-separated segments.
+ * 3. `p[1]` is finite, `>= 0`, and does not exceed `videoDuration` (when provided).
+ * 4. `m` is non-empty and `<= 100` characters.
+ * 5. `p[1]` is strictly non-decreasing (ascending order).
+ */
+export function validateIptvRawV1Json(
+  jsonText: string,
+  options?: { videoDuration?: number; fileName?: string }
+): IptvValidationResult {
+  const errors: string[] = [];
+  const prefix = options?.fileName ? `[${options.fileName}] ` : '';
+
+  let data: unknown;
+  try {
+    data = JSON.parse(jsonText);
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [
+        `${prefix}JSON 语法解析失败：${err instanceof Error ? err.message : String(err)}`,
+      ],
+      commentCount: 0,
+    };
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      ok: false,
+      errors: [`${prefix}根节点必须是 JSON 对象`],
+      commentCount: 0,
+    };
+  }
+
+  const obj = data as Record<string, unknown>;
+
+  if (obj.format !== IPTV_DANMU_RAW_FORMAT) {
+    errors.push(
+      `${prefix}format 字段无效（期望 "${IPTV_DANMU_RAW_FORMAT}"，实际 "${String(obj.format ?? '')}"）`
+    );
+  }
+  if (typeof obj.title !== 'string' || !obj.title.trim()) {
+    errors.push(`${prefix}缺少必填字段 title 或内容为空`);
+  }
+  if (typeof obj.episode !== 'string' || !obj.episode.trim()) {
+    errors.push(`${prefix}缺少必填字段 episode 或内容为空`);
+  }
+  if (!Array.isArray(obj.comments)) {
+    errors.push(`${prefix}缺少必填数组字段 comments`);
+    return { ok: false, errors, commentCount: 0 };
+  }
+
+  const durationLimit =
+    typeof options?.videoDuration === 'number' &&
+    Number.isFinite(options.videoDuration) &&
+    options.videoDuration > 0
+      ? options.videoDuration
+      : undefined;
+
+  let prevTime = -Infinity;
+  const MAX_ERRORS = 12;
+
+  for (let i = 0; i < obj.comments.length; i++) {
+    if (errors.length >= MAX_ERRORS) {
+      errors.push(`${prefix}错误过多，已截断其余条目校验`);
+      break;
+    }
+    const c = obj.comments[i] as Record<string, unknown> | null;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+      errors.push(`${prefix}第 ${i + 1} 条弹幕不是有效对象`);
+      continue;
+    }
+
+    if (typeof c.p !== 'string' || !c.p.trim()) {
+      errors.push(`${prefix}第 ${i + 1} 条缺少 p 字段`);
+      continue;
+    }
+    const parts = c.p.split(',');
+    if (parts.length !== 8) {
+      errors.push(
+        `${prefix}第 ${i + 1} 条 p 字段必须严格为 8 段（当前 ${parts.length} 段：${c.p}）`
+      );
+      continue;
+    }
+    const t = Number(parts[0]);
+    if (!Number.isFinite(t) || t < 0) {
+      errors.push(
+        `${prefix}第 ${i + 1} 条时间轴 p[1] 非法（必须 >= 0，当前 "${parts[0]}"）`
+      );
+    } else {
+      if (durationLimit !== undefined && t > durationLimit + 0.05) {
+        errors.push(
+          `${prefix}第 ${i + 1} 条时间轴 p[1]=${t.toFixed(3)}s 超过片长 ${durationLimit.toFixed(2)}s`
+        );
+      }
+      if (t < prevTime) {
+        errors.push(
+          `${prefix}第 ${i + 1} 条时间轴未按升序排列（${t.toFixed(3)}s < 上一条 ${prevTime.toFixed(3)}s）`
+        );
+      }
+      prevTime = t;
+    }
+
+    if (typeof c.m !== 'string' || !c.m.trim()) {
+      errors.push(`${prefix}第 ${i + 1} 条弹幕文案 m 为空`);
+    } else {
+      const charLen = Array.from(c.m).length;
+      if (charLen > 100) {
+        errors.push(
+          `${prefix}第 ${i + 1} 条弹幕文案 m 超过 100 字上限（当前 ${charLen} 字）`
+        );
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    commentCount: obj.comments.length,
+  };
+}
+

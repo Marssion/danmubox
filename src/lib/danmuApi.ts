@@ -655,7 +655,10 @@ export async function fetchCommentById(
         keyword: options.iptvMeta?.keyword,
         videoDuration: options.iptvMeta?.videoDuration ?? parsed.videoDuration,
       },
-      options.iptvConfig || DEFAULT_SETTINGS.iptvConfig
+      {
+        ...(options.iptvConfig || DEFAULT_SETTINGS.iptvConfig),
+        prependCloseHint: false,
+      }
     );
     return {
       content: iptvRes.json,
@@ -856,7 +859,10 @@ export async function fetchCommentByUrl(
         keyword: params.iptvMeta?.keyword,
         videoDuration: params.iptvMeta?.videoDuration ?? parsed.videoDuration,
       },
-      params.iptvConfig || DEFAULT_SETTINGS.iptvConfig
+      {
+        ...(params.iptvConfig || DEFAULT_SETTINGS.iptvConfig),
+        prependCloseHint: false,
+      }
     );
     return {
       content: iptvRes.json,

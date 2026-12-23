@@ -44,11 +44,16 @@ import {
 } from '../lib/danmuApi';
 import {
   buildExportFileName,
+  buildMd5SumsText,
+  computeTextMd5,
   getFormatMeta,
+  IPTV_DANMU_RAW_FORMAT,
   parseDanmuText,
   sanitizeFileName,
   triggerBrowserDownload,
+  validateIptvRawV1Json,
 } from '../lib/danmuFormats';
+import { IptvValidationModal } from './IptvValidationModal';
 import {
   detectItemSource,
   sortAnimesBySourcePriority,
@@ -380,6 +385,10 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
     zipName?: string;
   } | null>(null);
   const [sendingToCleaner, setSendingToCleaner] = useState(false);
+  const [validationAlert, setValidationAlert] = useState<{
+    title: string;
+    errors: string[];
+  } | null>(null);
 
   const pauseRequestedRef = useRef(false);
   const hydratedRef = useRef(false);
@@ -1647,7 +1656,13 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
 
     let generatedZipName: string | undefined;
     if (settings.batchAsZip && selectedPayloadRecords.length > 0) {
-      const zip = new JSZip();
+      const validationErrors: string[] = [];
+      const preparedItems: Array<{
+        subDir: string;
+        fileName: string;
+        content: string;
+      }> = [];
+
       for (const rec of selectedPayloadRecords) {
         const parentEntry = entriesRef.current.find((e) => e.id === rec.entryId);
         const selectedCand = parentEntry?.candidates.find(
@@ -1656,14 +1671,51 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
         const folderName = sanitizeFileName(
           selectedCand?.animeTitle || parentEntry?.queryTitle || rec.payload.title
         );
-        const folder =
-          settings.zipSubfolders && ready.length > 1 ? zip.folder(folderName) || zip : zip;
-        folder.file(rec.fileName, rec.rawContent);
+        const subDir = settings.zipSubfolders && ready.length > 1 ? folderName : '';
+        const relPath = subDir ? `${subDir}/${rec.fileName}` : rec.fileName;
+
+        const isIptvJson =
+          rec.payload.rawFormat === 'iptv-raw-v1' ||
+          (rec.fileName.toLowerCase().endsWith('.json') &&
+            rec.rawContent.includes(IPTV_DANMU_RAW_FORMAT));
+        if (isIptvJson) {
+          const check = validateIptvRawV1Json(rec.rawContent, {
+            videoDuration: rec.payload.videoDuration,
+            fileName: relPath,
+          });
+          if (!check.ok) {
+            validationErrors.push(...check.errors);
+          }
+        }
+        preparedItems.push({ subDir, fileName: rec.fileName, content: rec.rawContent });
       }
-      const blob = await zip.generateAsync({ type: 'blob' });
-      const dateStamp = new Date().toISOString().slice(0, 10);
-      generatedZipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
-      triggerBrowserDownload(blob, generatedZipName, 'application/zip');
+
+      if (validationErrors.length > 0) {
+        setValidationAlert({
+          title: `批量打包 IPTV JSON 严格校验未通过（${validationErrors.length} 处异常），已阻止导出`,
+          errors: validationErrors,
+        });
+        onNotify(
+          `批量导出校验发现 ${validationErrors.length} 处异常，已阻止生成损坏 ZIP 包`,
+          'error'
+        );
+      } else {
+        const zip = new JSZip();
+        const md5Entries: Array<{ path: string; md5: string }> = [];
+        for (const item of preparedItems) {
+          const folder = item.subDir ? zip.folder(item.subDir) || zip : zip;
+          folder.file(item.fileName, item.content);
+          const relPath = item.subDir ? `${item.subDir}/${item.fileName}` : item.fileName;
+          md5Entries.push({ path: relPath, md5: computeTextMd5(item.content) });
+        }
+        if (md5Entries.length > 0) {
+          zip.file('md5sums.txt', buildMd5SumsText(md5Entries));
+        }
+        const blob = await zip.generateAsync({ type: 'blob' });
+        const dateStamp = new Date().toISOString().slice(0, 10);
+        generatedZipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
+        triggerBrowserDownload(blob, generatedZipName, 'application/zip');
+      }
     }
 
     if (selectedPayloadRecords.length > 0) {
@@ -1750,7 +1802,14 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
       onNotify('当前没有已缓存的下载文件可打包', 'info');
       return;
     }
-    const zip = new JSZip();
+
+    const validationErrors: string[] = [];
+    const preparedItems: Array<{
+      subDir: string;
+      fileName: string;
+      content: string;
+    }> = [];
+
     for (const rec of records) {
       const parentEntry = entries.find((e) => e.id === rec.entryId);
       const selectedCand = parentEntry?.candidates.find(
@@ -1759,15 +1818,58 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
       const folderName = sanitizeFileName(
         selectedCand?.animeTitle || parentEntry?.queryTitle || rec.payload.title
       );
-      const folder = settings.zipSubfolders ? zip.folder(folderName) || zip : zip;
-      folder.file(rec.fileName, rec.rawContent);
+      const subDir = settings.zipSubfolders ? folderName : '';
+      const relPath = subDir ? `${subDir}/${rec.fileName}` : rec.fileName;
+
+      const isIptvJson =
+        rec.payload.rawFormat === 'iptv-raw-v1' ||
+        (rec.fileName.toLowerCase().endsWith('.json') &&
+          rec.rawContent.includes(IPTV_DANMU_RAW_FORMAT));
+      if (isIptvJson) {
+        const check = validateIptvRawV1Json(rec.rawContent, {
+          videoDuration: rec.payload.videoDuration,
+          fileName: relPath,
+        });
+        if (!check.ok) {
+          validationErrors.push(...check.errors);
+        }
+      }
+      preparedItems.push({ subDir, fileName: rec.fileName, content: rec.rawContent });
     }
+
+    if (validationErrors.length > 0) {
+      setValidationAlert({
+        title: `批量打包 IPTV JSON 严格校验未通过（${validationErrors.length} 处异常），已阻止导出`,
+        errors: validationErrors,
+      });
+      onNotify(
+        `批量导出校验发现 ${validationErrors.length} 处异常，已阻止打包`,
+        'error'
+      );
+      return;
+    }
+
+    const zip = new JSZip();
+    const md5Entries: Array<{ path: string; md5: string }> = [];
+    for (const item of preparedItems) {
+      const folder = item.subDir ? zip.folder(item.subDir) || zip : zip;
+      folder.file(item.fileName, item.content);
+      const relPath = item.subDir ? `${item.subDir}/${item.fileName}` : item.fileName;
+      md5Entries.push({ path: relPath, md5: computeTextMd5(item.content) });
+    }
+    if (md5Entries.length > 0) {
+      zip.file('md5sums.txt', buildMd5SumsText(md5Entries));
+    }
+
     const blob = await zip.generateAsync({ type: 'blob' });
     const dateStamp = new Date().toISOString().slice(0, 10);
     const meta = getFormatMeta(settings.defaultFormat);
     const zipName = `DanmuBox_批量弹幕_${dateStamp}_${meta.extension}.zip`;
     triggerBrowserDownload(blob, zipName, 'application/zip');
-    onNotify(`已打包导出 ${records.length} 个已下载弹幕文件（${zipName}）`, 'success');
+    onNotify(
+      `已打包导出 ${records.length} 个已下载弹幕文件 + md5sums.txt（${zipName}）`,
+      'success'
+    );
   };
 
   const commitEpisodeIptvDuration = (entryId: string, epIdx: number, raw: string) => {
@@ -3365,6 +3467,14 @@ export const BatchImportView: React.FC<BatchImportViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {validationAlert && (
+        <IptvValidationModal
+          title={validationAlert.title}
+          errors={validationAlert.errors}
+          onClose={() => setValidationAlert(null)}
+        />
       )}
     </div>
   );

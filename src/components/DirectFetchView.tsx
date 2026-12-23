@@ -313,7 +313,7 @@ export const DirectFetchView: React.FC<DirectFetchViewProps> = ({
           stem,
           source: formatProvenanceSource(profile, sourceOverride || endpointMode),
         },
-        settings.iptvConfig
+        { ...settings.iptvConfig, prependCloseHint: false }
       ).json;
     } else if (formatOverride === 'ass') {
       output = convertToAss(merged, settings.assConfig, targetInput.trim());

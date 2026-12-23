@@ -4396,17 +4396,17 @@ function scheduleIptvThreeTrackTimestamps(
 ): CleanedCommentRecord[] {
   const sorted = [...records].sort((a, b) => a.time - b.time);
   const TRACKS = 3;
-  const STAGE_W = 1280;
-  const SCROLL_DUR = 9.0;
-  const GAP_PX = 42;
-  const CHAR_PX = 24;
+  const STAGE_W = 1920;
+  const SCROLL_DUR = 12.0;
+  const GAP_PX = 56;
+  const CHAR_PX = 36;
 
   // Track next earliest clear entry time for each of the 3 IPTV top tracks
   const trackReadyAt: number[] = new Array(TRACKS).fill(-100);
   const out: CleanedCommentRecord[] = [];
 
   for (const rec of sorted) {
-    const estWidth = Math.max(96, Array.from(rec.text).length * CHAR_PX);
+    const estWidth = Math.max(144, Array.from(rec.text).length * CHAR_PX);
     const speed = (STAGE_W + estWidth) / SCROLL_DUR;
     // Time until tail clears right edge + gap
     const tailClearSec = (estWidth + GAP_PX) / speed;
@@ -8198,6 +8198,7 @@ export async function runDanmakuCleaningPipeline(
       ...iptvConfig,
       maxComments: 0, // Already density-controlled in Stage 5
       normalizePlaceholderFields: true,
+      prependCloseHint: iptvConfig.prependCloseHint !== false,
     }
   );
 

@@ -233,7 +233,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     fontName: 'PingFang SC',
     fontSize: 42,
     opacity: 0.85,
-    scrollDuration: 10,
+    scrollDuration: 12,
     staticDuration: 5,
     outline: 1.5,
     displayAreaRatio: 0.75,
@@ -244,6 +244,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     normalizePlaceholderFields: true,
     includeProvenance: true,
     maxTextLength: 100,
+    prependCloseHint: true,
   },
   aiConfig: {
     mode: 'local',

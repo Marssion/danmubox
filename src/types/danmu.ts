@@ -59,6 +59,7 @@ export interface IptvExportConfig {
   normalizePlaceholderFields: boolean; // true => p[2..8] fixed to 1,25,16777215,0,0,0,0
   includeProvenance: boolean; // true => include stem, source, episode_id, anime_id, keyword, fetched_at, downloaded, saved, sampled
   maxTextLength: number; // strictly <= 100
+  prependCloseHint?: boolean; // default true on final cleaned export: prepend close-hint comment if absent
 }
 
 export interface IptvRawMeta {

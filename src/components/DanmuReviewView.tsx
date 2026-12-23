@@ -22,12 +22,17 @@ import {
 } from 'lucide-react';
 import type { AppSettings, ParsedDanmuItem } from '../types/danmu';
 import {
+  buildMd5SumsText,
+  computeBytesMd5,
+  computeTextMd5,
   detectDanmuFileFormatAndReview,
   formatSeconds,
   serializeReviewedDanmuInOriginalFormat,
   triggerBrowserDownload,
+  validateIptvRawV1Json,
 } from '../lib/danmuFormats';
 import type { DetectedDanmuFileInfo } from '../lib/danmuFormats';
+import { IptvValidationModal } from './IptvValidationModal';
 import {
   buildAnnotationFileName,
   extractReviewPatchDocument,
@@ -108,6 +113,10 @@ export const DanmuReviewView: React.FC<DanmuReviewViewProps> = ({
   } | null>(null);
 
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [validationAlert, setValidationAlert] = useState<{
+    title: string;
+    errors: string[];
+  } | null>(null);
 
   const [nextFilePrompt, setNextFilePrompt] = useState<{
     completedFileName: string;
@@ -499,6 +508,20 @@ export const DanmuReviewView: React.FC<DanmuReviewViewProps> = ({
       iptvConfig: settings.iptvConfig,
     });
 
+    if (activeFile.originalFormat === 'iptv-raw-v1') {
+      const check = validateIptvRawV1Json(serialized.content, {
+        fileName: serialized.fileName,
+      });
+      if (!check.ok) {
+        setValidationAlert({
+          title: `审核导出校验失败（${serialized.fileName}），已阻止导出`,
+          errors: check.errors,
+        });
+        onNotify(check.errors[0] || 'IPTV 终版校验未通过，已阻止导出', 'error');
+        return;
+      }
+    }
+
     // Trigger immediate download of the modified file in its exact original format
     triggerBrowserDownload(serialized.content, serialized.fileName, serialized.mimeType);
 
@@ -630,23 +653,58 @@ export const DanmuReviewView: React.FC<DanmuReviewViewProps> = ({
       onNotify('当前没有已确认保存的审核文件可打包', 'info');
       return;
     }
+
+    const validationErrors: string[] = [];
+    for (const f of confirmedFiles) {
+      if (f.originalFormat === 'iptv-raw-v1') {
+        const check = validateIptvRawV1Json(f.confirmedContent!, {
+          fileName: f.savedFileName || f.fileName,
+        });
+        if (!check.ok) {
+          validationErrors.push(...check.errors);
+        }
+      }
+    }
+    if (validationErrors.length > 0) {
+      setValidationAlert({
+        title: `批量打包审核成片校验失败（${validationErrors.length} 处异常），已阻止导出`,
+        errors: validationErrors,
+      });
+      onNotify(
+        `批量打包审核成片校验发现 ${validationErrors.length} 处异常，已阻止导出`,
+        'error'
+      );
+      return;
+    }
+
     const zip = new JSZip();
     const patchDocs: ReviewPatchDocument[] = [];
+    const md5Entries: Array<{ path: string; md5: string }> = [];
 
     for (const f of confirmedFiles) {
-      zip.file(f.savedFileName || f.fileName, f.confirmedContent!);
+      const targetName = f.savedFileName || f.fileName;
+      zip.file(targetName, f.confirmedContent!);
+      md5Entries.push({ path: targetName, md5: computeTextMd5(f.confirmedContent!) });
       const patchDoc = extractReviewPatchDocument(f);
       if (patchDoc) {
         patchDocs.push(patchDoc);
         const xlsxBytes = serializeReviewPatchToXlsx(patchDoc);
-        zip.file(buildAnnotationFileName(f.savedFileName || f.fileName), xlsxBytes);
+        const annotationName = buildAnnotationFileName(targetName);
+        zip.file(annotationName, xlsxBytes);
+        md5Entries.push({ path: annotationName, md5: computeBytesMd5(xlsxBytes) });
       }
     }
 
     const dateStamp = new Date().toISOString().slice(0, 10);
     if (patchDocs.length >= 2) {
       const summaryBytes = serializeMultiReviewPatchesToSummaryXlsx(patchDocs);
-      zip.file(`00_审核批注变更汇总表_${dateStamp}.xlsx`, summaryBytes);
+      const summaryName = `00_审核批注变更汇总表_${dateStamp}.xlsx`;
+      zip.file(summaryName, summaryBytes);
+      md5Entries.push({ path: summaryName, md5: computeBytesMd5(summaryBytes) });
+    }
+
+    if (md5Entries.length > 0) {
+      zip.file('md5sums.txt', buildMd5SumsText(md5Entries));
     }
 
     const blob = await zip.generateAsync({ type: 'blob' });
@@ -654,8 +712,8 @@ export const DanmuReviewView: React.FC<DanmuReviewViewProps> = ({
     triggerBrowserDownload(blob, zipName, 'application/zip');
     onNotify(
       patchDocs.length > 0
-        ? `已打包导出 ${confirmedFiles.length} 个已审核弹幕文件及 ${patchDocs.length} 份审核批注变更表（${zipName}）`
-        : `已打包导出 ${confirmedFiles.length} 个已审核弹幕文件（${zipName}）`,
+        ? `已打包导出 ${confirmedFiles.length} 个已审核弹幕文件、${patchDocs.length} 份审核批注变更表及 md5sums.txt（${zipName}）`
+        : `已打包导出 ${confirmedFiles.length} 个已审核弹幕文件及 md5sums.txt（${zipName}）`,
       'success'
     );
   };
@@ -1661,6 +1719,14 @@ export const DanmuReviewView: React.FC<DanmuReviewViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {validationAlert && (
+        <IptvValidationModal
+          title={validationAlert.title}
+          errors={validationAlert.errors}
+          onClose={() => setValidationAlert(null)}
+        />
       )}
     </div>
   );

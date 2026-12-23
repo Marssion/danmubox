@@ -29,6 +29,7 @@ import {
   serializeToDplayerJson,
   serializeToIptvRawV1,
   triggerBrowserDownload,
+  validateIptvRawV1Json,
 } from '../lib/danmuFormats';
 
 interface InspectorViewProps {
@@ -66,6 +67,17 @@ const FULL_TRACK_COUNT = 8;
 const TV_VIRTUAL_W = 1920;
 const TV_TRACK_GAP_PX = 56;
 const TV_TOP_MARGIN_PX = 28;
+const TV_IPTV_TRACK_HEIGHT_PX = 60;
+const TV_IPTV_TRACK_ROW_GAP_PX = 10;
+
+type StbCapMode = 'standard' | 'lowend';
+const STB_CAP_PROFILES: Record<
+  StbCapMode,
+  { label: string; maxTotal: number; maxPerLane: number }
+> = {
+  standard: { label: '标准机顶盒', maxTotal: 24, maxPerLane: 8 },
+  lowend: { label: '低端机顶盒', maxTotal: 12, maxPerLane: 4 },
+};
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
 function measureDanmuWidth(text: string, fontPx: number): number {
@@ -116,6 +128,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [iptvRenderMode, setIptvRenderMode] = useState<boolean>(
     () => Boolean(payload?.iptvMeta) || payload?.rawFormat === 'iptv-raw-v1'
   );
+  const [stbCapMode, setStbCapMode] = useState<StbCapMode>('standard');
   const [dropOnOverflow, setDropOnOverflow] = useState<boolean>(true);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -203,7 +216,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const tvLaneHeightPx = Math.round(tvFontPx * 1.48);
   const visualScale = Math.max(0.2, stageWidth / TV_VIRTUAL_W);
   const renderFontPx = Math.max(10, Number((tvFontPx * visualScale).toFixed(1)));
-  const renderLineHeightPx = Math.max(14, Math.round(renderFontPx * 1.42));
+  const renderLineHeightPx = iptvRenderMode
+    ? Math.max(12, Math.round(TV_IPTV_TRACK_HEIGHT_PX * visualScale))
+    : Math.max(14, Math.round(renderFontPx * 1.42));
 
   const maxDuration = useMemo(() => {
     if (payload?.videoDuration && payload.videoDuration > 0) {
@@ -295,11 +310,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
    * - Standard mode: 8 scroll tracks + top/bottom fixed tracks, honoring original mode & color.
    * - Every track packs comments head-to-tail continuously without overlap (tail enters + catch-up safety check).
    */
-  const { scheduled, droppedCount, trackCount } = useMemo(() => {
+  const {
+    scheduled,
+    droppedCount,
+    droppedCapCount,
+    droppedTrackCount,
+    trackCount,
+    stbCapProfile,
+  } = useMemo(() => {
     const lanes = iptvRenderMode ? IPTV_TRACK_COUNT : FULL_TRACK_COUNT;
-    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
+    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 12);
     const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
     const safeStageW = TV_VIRTUAL_W;
+    const capProfile = STB_CAP_PROFILES[stbCapMode];
 
     const scrollTracks: Array<{
       startTime: number;
@@ -307,11 +330,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       width: number;
       speed: number;
     } | null> = new Array(lanes).fill(null);
+    const laneActiveEnds: number[][] = Array.from({ length: lanes }, () => []);
     const topTrackEnds: number[] = new Array(lanes).fill(-9999);
     const bottomTrackEnds: number[] = new Array(4).fill(-9999);
 
     const out: ScheduledDanmu[] = [];
-    let dropped = 0;
+    let droppedTrack = 0;
+    let droppedCap = 0;
 
     for (let i = 0; i < filteredItems.length; i++) {
       const item = filteredItems[i];
@@ -335,7 +360,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         }
         if (chosen === -1) {
           if (dropOnOverflow) {
-            dropped++;
+            droppedTrack++;
             continue;
           }
           chosen = 0;
@@ -369,7 +394,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         }
         if (chosen === -1) {
           if (dropOnOverflow) {
-            dropped++;
+            droppedTrack++;
             continue;
           }
           chosen = 0;
@@ -393,13 +418,38 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         continue;
       }
 
+      // IPTV 3-track hard simultaneous on-screen cap (standard: 24 total / 8 per track; low-end: 12 total / 4 per track)
+      if (iptvRenderMode) {
+        let totalActive = 0;
+        for (let l = 0; l < lanes; l++) {
+          const activeList = laneActiveEnds[l];
+          let writeIdx = 0;
+          for (let k = 0; k < activeList.length; k++) {
+            if (activeList[k] > item.time) {
+              activeList[writeIdx++] = activeList[k];
+            }
+          }
+          activeList.length = writeIdx;
+          totalActive += writeIdx;
+        }
+        if (totalActive >= capProfile.maxTotal) {
+          droppedCap++;
+          continue;
+        }
+      }
+
       // Rolling danmaku: fixed 1920x1080 TV virtual pixel width + velocity (matches real TV drop rate)
       const width = measureDanmuWidth(item.text, tvFontPx);
       const speed = (safeStageW + width) / scrollDur;
       const headToLeftEdgeTime = safeStageW / speed;
 
       let chosen = -1;
+      let hasLaneUnderCap = false;
       for (let l = 0; l < lanes; l++) {
+        if (iptvRenderMode && laneActiveEnds[l].length >= capProfile.maxPerLane) {
+          continue;
+        }
+        hasLaneUnderCap = true;
         const prev = scrollTracks[l];
         if (!prev) {
           chosen = l;
@@ -419,21 +469,36 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       }
 
       if (chosen === -1) {
-        if (dropOnOverflow) {
-          dropped++;
+        if (iptvRenderMode && !hasLaneUnderCap) {
+          droppedCap++;
           continue;
         }
-        // Fallback: pick track whose previous tail is furthest to the left (least overlap)
-        let bestLane = 0;
+        if (dropOnOverflow) {
+          droppedTrack++;
+          continue;
+        }
+        // Fallback: pick track (under per-lane cap when in IPTV mode) whose previous tail is furthest to the left
+        let bestLane = -1;
         let minTailX = Infinity;
         for (let l = 0; l < lanes; l++) {
-          const prev = scrollTracks[l]!;
+          if (iptvRenderMode && laneActiveEnds[l].length >= capProfile.maxPerLane) {
+            continue;
+          }
+          const prev = scrollTracks[l];
+          if (!prev) {
+            bestLane = l;
+            break;
+          }
           const tailX =
             safeStageW + prev.width - prev.speed * (item.time - prev.startTime);
           if (tailX < minTailX) {
             minTailX = tailX;
             bestLane = l;
           }
+        }
+        if (bestLane === -1) {
+          droppedCap++;
+          continue;
         }
         chosen = bestLane;
       }
@@ -444,6 +509,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         width,
         speed,
       };
+      if (iptvRenderMode) {
+        laneActiveEnds[chosen].push(item.time + scrollDur);
+      }
 
       out.push({
         item,
@@ -459,8 +527,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       });
     }
 
-    return { scheduled: out, droppedCount: dropped, trackCount: lanes };
-  }, [filteredItems, iptvRenderMode, dropOnOverflow, tvFontPx, settings.assConfig]);
+    return {
+      scheduled: out,
+      droppedCount: droppedTrack + droppedCap,
+      droppedCapCount: droppedCap,
+      droppedTrackCount: droppedTrack,
+      trackCount: lanes,
+      stbCapProfile: capProfile,
+    };
+  }, [filteredItems, iptvRenderMode, stbCapMode, dropOnOverflow, tvFontPx, settings.assConfig]);
 
   // Density histogram (60 buckets)
   const densityBuckets = useMemo(() => {
@@ -480,7 +555,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
   // Active scheduled comments visible at currentTime (O(log N) binary search, scaled from 1920px TV canvas to current stageWidth)
   const activeStageComments = useMemo(() => {
-    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 9);
+    const scrollDur = Math.max(4, settings.assConfig.scrollDuration || 12);
     const staticDur = Math.max(2, settings.assConfig.staticDuration || 5);
     const maxWindow = Math.max(scrollDur, staticDur);
     const minStartTime = currentTime - maxWindow;
@@ -603,8 +678,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             keyword: payload?.iptvMeta?.keyword ?? payload?.keyword,
             videoDuration: payload?.videoDuration,
           },
-          settings.iptvConfig
+          { ...settings.iptvConfig, prependCloseHint: false }
         );
+        const check = validateIptvRawV1Json(res.json, {
+          videoDuration: payload?.videoDuration,
+          fileName: `${stem}.json`,
+        });
+        if (!check.ok) {
+          const msg = `IPTV 终版校验未通过，已阻止导出：\n${check.errors.slice(0, 5).join('\n')}`;
+          setImportError(msg);
+          onNotify(check.errors[0] || 'IPTV 终版校验未通过，已阻止导出', 'error');
+          return;
+        }
+        setImportError(null);
         content = res.json;
         exportedCount = res.saved;
         ext = 'json';
@@ -644,8 +730,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   };
 
   // Track vertical geometry inside the 16:9 stage (proportionally scaled from 1920x1080 TV canvas)
+  // IPTV 3-track mode uses 60px track height + 10px row gap scaled by stageWidth / 1920
   const laneTopPx = (lane: number) =>
-    Math.round((TV_TOP_MARGIN_PX + lane * tvLaneHeightPx) * visualScale);
+    iptvRenderMode
+      ? Math.round(
+          (TV_TOP_MARGIN_PX +
+            lane * (TV_IPTV_TRACK_HEIGHT_PX + TV_IPTV_TRACK_ROW_GAP_PX)) *
+            visualScale
+        )
+      : Math.round((TV_TOP_MARGIN_PX + lane * tvLaneHeightPx) * visualScale);
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -865,14 +958,54 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     />
                     满轨防重叠丢弃
                   </label>
+                  {iptvRenderMode && (
+                    <div
+                      className="inline-flex items-center p-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700"
+                      title="切换 IPTV 机顶盒同屏硬上限（超限按时间顺序丢弃不堆积）"
+                    >
+                      {(
+                        [
+                          ['standard', '标准机顶盒 24/8'],
+                          ['lowend', '低端机顶盒 12/4'],
+                        ] as const
+                      ).map(([modeKey, label]) => (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          onClick={() => setStbCapMode(modeKey)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                            stbCapMode === modeKey
+                              ? modeKey === 'lowend'
+                                ? 'bg-amber-600 text-white'
+                                : 'bg-blue-600 text-white'
+                              : isFullscreen
+                                ? 'text-slate-300 hover:text-white'
+                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <span
                   className={`font-mono tabular-nums shrink-0 ${
                     isFullscreen ? 'text-slate-300' : 'text-slate-500'
                   }`}
                 >
-                  1920×1080 基准 · {trackCount} 轨 · 同屏 {activeStageComments.length}
-                  {droppedCount > 0 ? ` · 满轨丢弃 ${droppedCount}` : ''}
+                  1920×1080{iptvRenderMode ? ' · 60px轨/10px距' : ''} · {trackCount} 轨 · 同屏{' '}
+                  {activeStageComments.length}
+                  {iptvRenderMode ? `/${stbCapProfile.maxTotal}` : ''}
+                  {droppedCount > 0 && (
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                      {' '}
+                      · 丢弃 {droppedCount}
+                      {iptvRenderMode
+                        ? `（上限 ${droppedCapCount} / 拥挤 ${droppedTrackCount}）`
+                        : ''}
+                    </span>
+                  )}
                 </span>
               </div>
 
@@ -888,7 +1021,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 {iptvRenderMode && (
                   <div
                     className="pointer-events-none absolute inset-x-0 top-0 border-b border-dashed border-slate-700/60"
-                    style={{ height: `${laneTopPx(IPTV_TRACK_COUNT) + 4}px` }}
+                    style={{
+                      height: `${Math.round(
+                        (TV_TOP_MARGIN_PX +
+                          IPTV_TRACK_COUNT * TV_IPTV_TRACK_HEIGHT_PX +
+                          (IPTV_TRACK_COUNT - 1) * TV_IPTV_TRACK_ROW_GAP_PX +
+                          6) *
+                          visualScale
+                      )}px`,
+                    }}
                   >
                     {[0, 1, 2].map((l) => (
                       <div

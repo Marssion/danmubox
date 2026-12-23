@@ -18,12 +18,17 @@ import {
 } from 'lucide-react';
 import type { AppSettings, IptvRawMeta, ParsedDanmuItem } from '../types/danmu';
 import {
+  buildMd5SumsText,
+  computeBytesMd5,
+  computeTextMd5,
   detectDanmuFileFormatAndReview,
   formatSeconds,
   serializeReviewedDanmuInOriginalFormat,
   triggerBrowserDownload,
+  validateIptvRawV1Json,
 } from '../lib/danmuFormats';
 import type { OriginalDanmuFileFormat } from '../lib/danmuFormats';
+import { IptvValidationModal } from './IptvValidationModal';
 import {
   applyLocalPatchToItems,
   buildAnnotationFileName,
@@ -154,6 +159,10 @@ export const ReviewPatchView: React.FC<ReviewPatchViewProps> = ({
   const [rowFilter, setRowFilter] = useState<PatchRowFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedContextId, setExpandedContextId] = useState<string | null>(null);
+  const [validationAlert, setValidationAlert] = useState<{
+    title: string;
+    errors: string[];
+  } | null>(null);
 
   const unifiedInputRef = useRef<HTMLInputElement | null>(null);
   const patchOnlyInputRef = useRef<HTMLInputElement | null>(null);
@@ -540,6 +549,12 @@ export const ReviewPatchView: React.FC<ReviewPatchViewProps> = ({
     const zip = new JSZip();
     const patchDocs: ReviewPatchDocument[] = [];
     const updatedTasksMap = new Map<string, Partial<PatchTaskItem>>();
+    const validationErrors: string[] = [];
+    const preparedExports: Array<{
+      fileName: string;
+      content: string;
+      patchDoc?: ReviewPatchDocument | null;
+    }> = [];
 
     for (const task of pairableTasks) {
       const src = danmuSources.find((s) => s.id === task.boundDanmuId);
@@ -591,11 +606,38 @@ export const ReviewPatchView: React.FC<ReviewPatchViewProps> = ({
         });
       }
 
-      zip.file(fileName, content);
-      if (patchDoc) {
-        patchDocs.push(patchDoc);
-        const xlsxBytes = serializeReviewPatchToXlsx(patchDoc);
-        zip.file(buildAnnotationFileName(fileName), xlsxBytes);
+      if (src.originalFormat === 'iptv-raw-v1') {
+        const check = validateIptvRawV1Json(content, { fileName });
+        if (!check.ok) {
+          validationErrors.push(...check.errors);
+        }
+      }
+
+      preparedExports.push({ fileName, content, patchDoc });
+    }
+
+    if (validationErrors.length > 0) {
+      setValidationAlert({
+        title: `批量打包局部修订成片校验失败（${validationErrors.length} 处异常），已阻止导出`,
+        errors: validationErrors,
+      });
+      onNotify(
+        `批量打包校验发现 ${validationErrors.length} 处异常，已阻止导出坏包`,
+        'error'
+      );
+      return;
+    }
+
+    const md5Entries: Array<{ path: string; md5: string }> = [];
+    for (const item of preparedExports) {
+      zip.file(item.fileName, item.content);
+      md5Entries.push({ path: item.fileName, md5: computeTextMd5(item.content) });
+      if (item.patchDoc) {
+        patchDocs.push(item.patchDoc);
+        const xlsxBytes = serializeReviewPatchToXlsx(item.patchDoc);
+        const annotationName = buildAnnotationFileName(item.fileName);
+        zip.file(annotationName, xlsxBytes);
+        md5Entries.push({ path: annotationName, md5: computeBytesMd5(xlsxBytes) });
       }
     }
 
@@ -611,14 +653,20 @@ export const ReviewPatchView: React.FC<ReviewPatchViewProps> = ({
     const dateStamp = new Date().toISOString().slice(0, 10);
     if (patchDocs.length >= 2) {
       const summaryBytes = serializeMultiReviewPatchesToSummaryXlsx(patchDocs);
-      zip.file(`00_审核批注变更汇总表_${dateStamp}.xlsx`, summaryBytes);
+      const summaryName = `00_审核批注变更汇总表_${dateStamp}.xlsx`;
+      zip.file(summaryName, summaryBytes);
+      md5Entries.push({ path: summaryName, md5: computeBytesMd5(summaryBytes) });
+    }
+
+    if (md5Entries.length > 0) {
+      zip.file('md5sums.txt', buildMd5SumsText(md5Entries));
     }
 
     const blob = await zip.generateAsync({ type: 'blob' });
     const zipName = `DanmuBox_局部修订弹幕_${dateStamp}.zip`;
     triggerBrowserDownload(blob, zipName, 'application/zip');
     onNotify(
-      `已打包导出 ${pairableTasks.length} 个局部修订弹幕文件及 ${patchDocs.length} 份批注变更表（${zipName}）`,
+      `已打包导出 ${pairableTasks.length} 个局部修订弹幕文件、${patchDocs.length} 份批注变更表及 md5sums.txt（${zipName}）`,
       'success'
     );
   };
@@ -1428,6 +1476,14 @@ export const ReviewPatchView: React.FC<ReviewPatchViewProps> = ({
           )}
         </section>
       </div>
+
+      {validationAlert && (
+        <IptvValidationModal
+          title={validationAlert.title}
+          errors={validationAlert.errors}
+          onClose={() => setValidationAlert(null)}
+        />
+      )}
     </div>
   );
 };

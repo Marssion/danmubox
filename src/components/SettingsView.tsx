@@ -551,6 +551,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               写入可选溯源审计字段（stem / source / episode_id / anime_id / fetched_at / downloaded / saved / sampled）
             </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.iptvConfig.prependCloseHint !== false}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    iptvConfig: {
+                      ...settings.iptvConfig,
+                      prependCloseHint: e.target.checked,
+                    },
+                  })
+                }
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              清洗成片导出时自动在首条插入关闭提示弹幕（防重复插入）
+            </label>
           </div>
         </div>
 
@@ -628,7 +644,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onUpdateSettings({
                     assConfig: {
                       ...settings.assConfig,
-                      scrollDuration: Number(e.target.value) || 10,
+                      scrollDuration: Number(e.target.value) || 12,
                     },
                   })
                 }
