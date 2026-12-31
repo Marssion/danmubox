@@ -14,6 +14,7 @@ publish: null
 files:
   - electron/main.cjs
   - electron/preload.cjs
+  - electron/snifferParser.cjs
   - build/icon.png
   - build/icon.ico
   - server.mjs

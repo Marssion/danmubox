@@ -12,6 +12,9 @@ export interface SniffedMediaStream {
   pageUrl: string;
   pageTitle: string;
   contentLength?: number;
+  durationSec?: number;
+  drmType?: 'none' | 'aes128' | 'drm';
+  sourceTag?: string;
   detectedAt: number;
 }
 
@@ -26,6 +29,18 @@ export interface BuiltinWebPlayerStatus {
   volume?: number;
   pageUrl: string;
   pageTitle: string;
+}
+
+export interface InPageAudioCaptureResult {
+  ok: boolean;
+  method?: 'in-page-captureStream';
+  bins?: Array<{ t: number; rms: number; flux: number; bands: number[] }>;
+  actualDurSec?: number;
+  startVideoTimeSec?: number;
+  endVideoTimeSec?: number;
+  maxRms?: number;
+  reason?: string;
+  error?: string;
 }
 
 export interface DanmuBoxElectronBridge {
@@ -54,6 +69,10 @@ export interface DanmuBoxElectronBridge {
     sourceName?: string;
     error?: string;
   }>;
+  captureWebVideoAudio?: (opts?: {
+    durationSec?: number;
+    waitForSoundMaxSec?: number;
+  }) => Promise<InPageAudioCaptureResult>;
   onSniffedStreamsUpdated: (cb: (streams: SniffedMediaStream[]) => void) => () => void;
   onSnifferStateChanged: (
     cb: (state: { open: boolean; pageUrl: string; pageTitle: string }) => void

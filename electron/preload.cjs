@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('danmuboxElectron', {
   getWebPlayerStatus: () => ipcRenderer.invoke('danmubox:get-web-player-status'),
   controlWebPlayer: (action) => ipcRenderer.invoke('danmubox:control-web-player', action || {}),
   prepareAutoAudioCapture: () => ipcRenderer.invoke('danmubox:prepare-auto-audio-capture'),
+  captureWebVideoAudio: (opts) => ipcRenderer.invoke('danmubox:capture-web-video-audio', opts || {}),
 
   onSniffedStreamsUpdated: (callback) => {
     if (typeof callback !== 'function') return () => {};

@@ -1320,24 +1320,64 @@ export function VideoDiffView({
     setSpotCountdownSec(null);
     try {
       const localTrack = await ensureLocalVideoBSpectralTrack();
+      let snippetBins: AudioSpectralBin[] = [];
+      let actualDurSec = 0;
 
-      if (usingBuiltinSniffer && electronBridge?.isElectron) {
-        await electronBridge.prepareAutoAudioCapture();
-        setSpotStatusText('正在直连内置网播窗口内录 10 秒声音（免弹窗，请保持播放）...');
-      } else {
-        setSpotStatusText(
-          '请在弹窗中选择正在播放网播视频的「浏览器标签页」，并务必勾选左下角「同时分享标签页音频」...'
-        );
+      // Path A (Preferred in Electron): Direct digital PCM capture from built-in window's <video>.captureStream()
+      // Requires ZERO macOS Screen Recording permissions, works even when speakers are muted!
+      let capturedInPage = false;
+      if (usingBuiltinSniffer && electronBridge?.isElectron && electronBridge.captureWebVideoAudio) {
+        setSpotStatusText('正在直采内置播放器数字音轨（8 秒，免录屏权限、不受静音影响）...');
+        const inPage = await electronBridge.captureWebVideoAudio({
+          durationSec: 8,
+          waitForSoundMaxSec: 8,
+        });
+        if (inPage?.ok && Array.isArray(inPage.bins) && inPage.bins.length >= 16) {
+          snippetBins = inPage.bins;
+          actualDurSec = inPage.actualDurSec || Math.round(inPage.bins.length * 0.25 * 10) / 10;
+          if (typeof inPage.startVideoTimeSec === 'number' && inPage.startVideoTimeSec > 0) {
+            parsedOnlineTime = Math.round(inPage.startVideoTimeSec * 10) / 10;
+            setSpotOnlineTimeText(formatDurationClock(Math.round(parsedOnlineTime)));
+          }
+          capturedInPage = true;
+        } else if (inPage?.reason === 'drm_or_silent') {
+          setSpotStatusText('检测到平台硬件 DRM 加密音轨，正在切换至系统音频回环内录（10 秒）...');
+        }
       }
-      const { bins: snippetBins, actualDurSec } = await captureWebTabAudioSnippet(
-        10,
-        (secLeft) => {
-          setSpotCountdownSec(secLeft);
+
+      // Path B (Fallback for Browser tab OR Hardware Widevine/FairPlay DRM): Display Audio Loopback
+      if (!capturedInPage) {
+        if (usingBuiltinSniffer && electronBridge?.isElectron) {
+          await electronBridge.prepareAutoAudioCapture();
+          setSpotStatusText('正在直连内置网播窗口内录 10 秒声音（免弹窗，请保持播放）...');
+        } else {
           setSpotStatusText(
-            `${usingBuiltinSniffer ? '正在内录内置网播窗口声音' : '正在采集网播标签页声音'}（剩余 ${secLeft} 秒，请保持网页正常播放）...`
+            '请在弹窗中选择正在播放网播视频的「浏览器标签页」，并务必勾选左下角「同时分享标签页音频」...'
           );
         }
-      );
+        try {
+          const cap = await captureWebTabAudioSnippet(10, (secLeft) => {
+            setSpotCountdownSec(secLeft);
+            setSpotStatusText(
+              `${usingBuiltinSniffer ? '正在内录内置网播窗口声音' : '正在采集网播标签页声音'}（剩余 ${secLeft} 秒，请保持网页正常播放）...`
+            );
+          });
+          snippetBins = cap.bins;
+          actualDurSec = cap.actualDurSec;
+        } catch (capErr) {
+          const rawMsg = capErr instanceof Error ? capErr.message : '网页听音采集失败';
+          if (
+            electronBridge?.isElectron &&
+            electronBridge.platform === 'darwin' &&
+            /静音|音轨|声音/.test(rawMsg)
+          ) {
+            throw new Error(
+              `${rawMsg}（macOS 硬件 DRM 音频回环需在「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选 DanmuBox 后重启）`
+            );
+          }
+          throw capErr;
+        }
+      }
 
       setSpotCountdownSec(null);
       setSpotStatusText('正在与本地视频 B 全片 4Hz 声纹进行毫秒级比对定位...');
@@ -1439,9 +1479,23 @@ export function VideoDiffView({
       );
       const uniqueTargets = Array.from(new Set(targets)).sort((a, b) => a - b);
 
-      setSpotStatusText('正在静默连接内置网播窗口音频通道（无需弹窗授权）...');
-      await electronBridge.prepareAutoAudioCapture();
-      audioStream = await openDisplayAudioStream();
+      // Dual-path capture strategy:
+      // 1) Prefer direct in-page `<video>.captureStream()` (zero macOS Screen Recording permissions!)
+      // 2) Only fall back to OS loopback `openDisplayAudioStream()` if stream is hardware EME/DRM
+      let useLoopbackFallback = !electronBridge.captureWebVideoAudio;
+      let loopbackPermHint = false;
+
+      const ensureLoopbackStream = async () => {
+        if (audioStream) return audioStream;
+        setSpotStatusText('正在连接内置网播窗口系统音频回环通道（硬件 DRM 兼容模式）...');
+        await electronBridge.prepareAutoAudioCapture();
+        audioStream = await openDisplayAudioStream();
+        return audioStream;
+      };
+
+      if (useLoopbackFallback) {
+        await ensureLoopbackStream();
+      }
 
       const waitForPlayerAdvancing = async (
         pointIdx: number,
@@ -1509,38 +1563,77 @@ export function VideoDiffView({
         setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
 
         try {
-          const { bins: snippetBins, actualDurSec } = await recordAudioSnippetFromStream(
-            audioStream,
-            7,
-            (secLeft) => {
-              setSpotCountdownSec(secLeft);
-              setSpotStatusText(
-                `[自动 ${i + 1}/${uniqueTargets.length}] 检测到声音，内录网播 ${formatDurationClock(Math.round(actualOnlineSec))}（剩余 ${secLeft}s）...`
-              );
-            },
-            {
-              waitForSoundMaxSec: 10,
-              shouldAbort: () => autoMultiAbortRef.current,
-              onWaitingForSound: (waitedSec) => {
-                setSpotCountdownSec(null);
+          let snippetBins: AudioSpectralBin[] = [];
+          let actualDurSec = 0;
+
+          if (!useLoopbackFallback && electronBridge.captureWebVideoAudio) {
+            setSpotStatusText(
+              `[自动 ${i + 1}/${uniqueTargets.length}] 正在直采播放器数字音轨 ${formatDurationClock(Math.round(actualOnlineSec))}（7 秒，免录屏权限）...`
+            );
+            const inPage = await electronBridge.captureWebVideoAudio({
+              durationSec: 7,
+              waitForSoundMaxSec: 9,
+            });
+            if (autoMultiAbortRef.current) break;
+
+            if (inPage?.ok && Array.isArray(inPage.bins) && inPage.bins.length >= 16) {
+              snippetBins = inPage.bins;
+              actualDurSec = inPage.actualDurSec || Math.round(inPage.bins.length * 0.25 * 10) / 10;
+              if (typeof inPage.startVideoTimeSec === 'number' && inPage.startVideoTimeSec > 0) {
+                actualOnlineSec = Math.round(inPage.startVideoTimeSec * 10) / 10;
+                setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
+              }
+            } else if (
+              inPage?.reason === 'drm_or_silent' ||
+              inPage?.reason === 'unsupported' ||
+              inPage?.reason === 'no_audio_track'
+            ) {
+              // Permanently switch to OS loopback for this DRM session and immediately retry this point
+              useLoopbackFallback = true;
+              await ensureLoopbackStream();
+            } else {
+              throw new Error(inPage?.error || '该点位直采静音或超时');
+            }
+          }
+
+          if (useLoopbackFallback && snippetBins.length === 0) {
+            const streamToUse = await ensureLoopbackStream();
+            const cap = await recordAudioSnippetFromStream(
+              streamToUse,
+              7,
+              (secLeft) => {
+                setSpotCountdownSec(secLeft);
                 setSpotStatusText(
-                  `[自动 ${i + 1}/${uniqueTargets.length}] 等待网播输出声音（已等 ${waitedSec}s，出声后才开始 7 秒倒计时）...`
+                  `[自动 ${i + 1}/${uniqueTargets.length}] 检测到声音，内录网播 ${formatDurationClock(Math.round(actualOnlineSec))}（剩余 ${secLeft}s）...`
                 );
               },
-              onSoundStarted: () => {
-                // Re-read exact video clock the instant audio begins
-                void electronBridge
-                  .getWebPlayerStatus()
-                  .then((stNow) => {
-                    if (stNow?.found && Number.isFinite(stNow.currentTime) && stNow.currentTime > 0) {
-                      actualOnlineSec = Math.round(stNow.currentTime * 10) / 10;
-                      setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
-                    }
-                  })
-                  .catch(() => {});
-              },
-            }
-          );
+              {
+                waitForSoundMaxSec: 10,
+                shouldAbort: () => autoMultiAbortRef.current,
+                onWaitingForSound: (waitedSec) => {
+                  setSpotCountdownSec(null);
+                  setSpotStatusText(
+                    `[自动 ${i + 1}/${uniqueTargets.length}] 等待网播输出声音（已等 ${waitedSec}s，出声后才开始 7 秒倒计时）...`
+                  );
+                },
+                onSoundStarted: () => {
+                  // Re-read exact video clock the instant audio begins
+                  void electronBridge
+                    .getWebPlayerStatus()
+                    .then((stNow) => {
+                      if (stNow?.found && Number.isFinite(stNow.currentTime) && stNow.currentTime > 0) {
+                        actualOnlineSec = Math.round(stNow.currentTime * 10) / 10;
+                        setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
+                      }
+                    })
+                    .catch(() => {});
+                },
+              }
+            );
+            snippetBins = cap.bins;
+            actualDurSec = cap.actualDurSec;
+          }
+
           setSpotCountdownSec(null);
           if (autoMultiAbortRef.current) break;
 
@@ -1577,6 +1670,13 @@ export function VideoDiffView({
           if (autoMultiAbortRef.current) break;
           skippedPoints++;
           const ptMsg = ptErr instanceof Error ? ptErr.message : '';
+          if (
+            useLoopbackFallback &&
+            electronBridge.platform === 'darwin' &&
+            /静音|超时|音轨/.test(ptMsg)
+          ) {
+            loopbackPermHint = true;
+          }
           setSpotStatusText(
             `[自动 ${i + 1}/${uniqueTargets.length}] 该点位跳过（${ptMsg || '缓冲超时或无声'}），继续下一点位...`
           );
@@ -1589,6 +1689,11 @@ export function VideoDiffView({
           `自动多点听音对齐完成！成功锁定 ${collectedAnchors.length}/${uniqueTargets.length} 组声纹锚点${skippedPoints > 0 ? `（自动跳过 ${skippedPoints} 处静音/缓冲点）` : ''}，已生成弹幕校时规则`,
           'success'
         );
+      } else if (loopbackPermHint) {
+        onNotify(
+          '自动听音未能录到系统声音：该视频为硬件 DRM 加密，macOS 需在「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选 DanmuBox 后重启应用',
+          'error'
+        );
       } else {
         onNotify(
           '自动听音未找到吻合片段：请确认内置窗口正片未静音、且与右侧本地视频 B 属于同一集',
@@ -1598,8 +1703,9 @@ export function VideoDiffView({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '自动多点听音对齐失败', 'error');
     } finally {
-      if (audioStream) {
-        audioStream.getTracks().forEach((t) => t.stop());
+      const activeAudioStream = audioStream as MediaStream | null;
+      if (activeAudioStream) {
+        activeAudioStream.getTracks().forEach((t) => t.stop());
       }
       await electronBridge.controlWebPlayer({ type: 'pause' }).catch(() => {});
       setAutoMultiRunning(false);
@@ -2465,7 +2571,15 @@ export function VideoDiffView({
                               >
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
-                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 shrink-0">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                                        stream.kind === 'hls' && stream.score >= 100
+                                          ? 'bg-emerald-600 text-white'
+                                          : stream.kind === 'audio'
+                                            ? 'bg-blue-600 text-white'
+                                            : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200'
+                                      }`}
+                                    >
                                       {stream.kind}
                                     </span>
                                     {stream.kind === 'audio' && (
@@ -2473,12 +2587,23 @@ export function VideoDiffView({
                                         纯音轨·极速
                                       </span>
                                     )}
+                                    {stream.drmType === 'drm' && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 shrink-0">
+                                        DRM加密
+                                      </span>
+                                    )}
                                     {stream.cookie && (
                                       <span className="px-1 py-0.5 rounded text-[10px] bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 shrink-0">
                                         带VIP鉴权
                                       </span>
                                     )}
-                                    <span className="text-zinc-500 dark:text-zinc-400 truncate font-mono">
+                                    <span
+                                      className={`truncate font-mono ${
+                                        stream.label.includes('疑似广告') || stream.label.includes('短片')
+                                          ? 'text-zinc-400 dark:text-zinc-500'
+                                          : 'text-zinc-700 dark:text-zinc-200 font-medium'
+                                      }`}
+                                    >
                                       {stream.label}
                                     </span>
                                   </div>

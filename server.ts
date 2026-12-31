@@ -2763,8 +2763,8 @@ async function startServer() {
     const binCount = Math.floor(totalSamples / samplesPerBin);
     if (binCount === 0) return [];
 
-    // 8 log-frequency band edges up to Nyquist (4000Hz at 8kHz SR)
-    const edges = [60, 140, 260, 480, 820, 1350, 2100, 3000, 3950];
+    // 8 log-frequency band edges matched 1:1 with browser computeSpectralBinsFromPcm
+    const edges = [80, 170, 310, 520, 860, 1380, 2100, 3000, 3950];
     const hzPerBin = sampleRate / N;
     const bStart = edges.slice(0, 8).map((hz) => Math.max(1, Math.floor(hz / hzPerBin)));
     const bEnd = edges
@@ -3350,6 +3350,116 @@ async function startServer() {
     return null;
   }
 
+  // Loopback-only in-memory cache for inline `#EXTM3U` playlists extracted from JSON APIs
+  // (e.g., iQIYI `/dash` or Tencent `proxyhttp` where the player never fetches a `.m3u8` URL directly).
+  const INLINE_PLAYLIST_TTL_MS = 30 * 60 * 1000;
+  const SAFE_PLAYLIST_ID_RE = /^pl_[a-z0-9]{8,32}$/;
+  const inlinePlaylistStore = new Map<string, { content: string; createdAt: number }>();
+
+  function pruneInlinePlaylists() {
+    const now = Date.now();
+    for (const [k, v] of inlinePlaylistStore.entries()) {
+      if (now - v.createdAt > INLINE_PLAYLIST_TTL_MS) {
+        inlinePlaylistStore.delete(k);
+      }
+    }
+    if (inlinePlaylistStore.size > 40) {
+      const oldest = Array.from(inlinePlaylistStore.entries()).sort(
+        (a, b) => a[1].createdAt - b[1].createdAt
+      );
+      for (let i = 0; i < oldest.length - 40; i++) {
+        inlinePlaylistStore.delete(oldest[i][0]);
+      }
+    }
+  }
+
+  function sanitizeInlineM3u8Content(rawContent: string): string {
+    const lines = rawContent.split(/\r?\n/);
+    const out: string[] = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('#')) {
+        // Reject file:// or local URIs inside EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA
+        const uriMatch = trimmed.match(/URI="([^"]+)"/i);
+        if (uriMatch?.[1]) {
+          const u = uriMatch[1].trim();
+          if (!/^https?:\/\//i.test(u)) {
+            throw new Error('内嵌 M3U8 清单包含非法非 HTTP(S) URI');
+          }
+          const host = new URL(u).hostname.toLowerCase();
+          if (host === 'localhost' || host.endsWith('.local') || BLOCKED_HOSTS.has(host) || (net.isIP(host) && isPrivateOrReservedIp(host))) {
+            throw new Error('内嵌 M3U8 清单包含受限内网 URI');
+          }
+        }
+        out.push(trimmed);
+      } else {
+        // Segment URI must be public http(s)://
+        if (!/^https?:\/\//i.test(trimmed)) {
+          throw new Error('内嵌 M3U8 分片必须为完整 http(s) 绝对地址');
+        }
+        const parsedSeg = new URL(trimmed);
+        const host = parsedSeg.hostname.toLowerCase();
+        if (host === 'localhost' || host.endsWith('.local') || BLOCKED_HOSTS.has(host) || (net.isIP(host) && isPrivateOrReservedIp(host))) {
+          throw new Error('内嵌 M3U8 分片包含受限内网地址');
+        }
+        out.push(trimmed);
+      }
+    }
+    if (!out[0]?.startsWith('#EXTM3U')) {
+      throw new Error('无效的 #EXTM3U 清单内容');
+    }
+    return `${out.join('\n')}\n`;
+  }
+
+  app.post('/api/video/inline-playlist', (req: Request, res: Response) => {
+    if (!isLoopbackRequest(req)) {
+      res.status(403).json({ error: '仅允许本机桌面端写入内嵌播放清单' });
+      return;
+    }
+    try {
+      const content = String((req.body as { content?: string })?.content || '');
+      if (!content || content.length > 2 * 1024 * 1024) {
+        res.status(400).json({ error: '无效或过大的内嵌 M3U8 清单' });
+        return;
+      }
+      const safeContent = sanitizeInlineM3u8Content(content);
+      pruneInlinePlaylists();
+      const id = `pl_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      inlinePlaylistStore.set(id, { content: safeContent, createdAt: Date.now() });
+      res.json({
+        ok: true,
+        id,
+        url: `http://127.0.0.1:${PORT}/api/video/inline-playlist/${id}.m3u8`,
+      });
+    } catch (err: unknown) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '内嵌 M3U8 校验失败',
+      });
+    }
+  });
+
+  app.get('/api/video/inline-playlist/:id.m3u8', (req: Request, res: Response) => {
+    if (!isLoopbackRequest(req)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!SAFE_PLAYLIST_ID_RE.test(id)) {
+      res.status(400).send('Invalid playlist ID');
+      return;
+    }
+    const entry = inlinePlaylistStore.get(id);
+    if (!entry) {
+      res.status(404).send('Playlist expired');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(entry.content);
+  });
+
   app.post('/api/video/diff-extract-url', async (req: Request, res: Response) => {
     try {
       const { url, headers, isSniffedStream } = (req.body || {}) as {
@@ -3362,7 +3472,20 @@ async function startServer() {
           cookie?: string;
         };
       };
-      const parsed = await validatePublicMediaUrl(String(url || ''));
+
+      // Allow our own verified loopback inline-playlist URL (every segment URI inside was already SSRF-validated!)
+      const rawUrlStr = String(url || '').trim();
+      const inlineMatch = rawUrlStr.match(
+        /^http:\/\/127\.0\.0\.1:(\d+)\/api\/video\/inline-playlist\/(pl_[a-z0-9]{8,32})\.m3u8$/
+      );
+      let parsed: URL;
+      let isLocalInlinePlaylist = false;
+      if (inlineMatch && Number(inlineMatch[1]) === PORT && inlinePlaylistStore.has(inlineMatch[2])) {
+        parsed = new URL(rawUrlStr);
+        isLocalInlinePlaylist = true;
+      } else {
+        parsed = await validatePublicMediaUrl(rawUrlStr);
+      }
 
       const workingFfmpeg = await resolveWorkingFfmpeg();
       if (!workingFfmpeg) {
@@ -3448,7 +3571,7 @@ async function startServer() {
 
       // Smart HLS pre-inspector: for master .m3u8 playlists, automatically select pure-audio or LOWEST-bandwidth
       // variant so we pull minimal bytes (~5x–10x faster than default 1080p!) and fast-detect DRM playlists.
-      if (/\.m3u8(\?|$|#)/i.test(streamUrl) || /m3u8/i.test(streamUrl)) {
+      if (!isLocalInlinePlaylist && (/\.m3u8(\?|$|#)/i.test(streamUrl) || /m3u8/i.test(streamUrl))) {
         try {
           const probeHeaders: Record<string, string> = {};
           if (reqUserAgent) probeHeaders['User-Agent'] = reqUserAgent;

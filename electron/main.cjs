@@ -11,6 +11,11 @@ const fs = require('fs');
 const net = require('net');
 const http = require('http');
 const { spawn } = require('child_process');
+const {
+  classifyMediaStream,
+  shouldInspectResponseBody,
+  extractStreamsFromNetworkBody,
+} = require('./snifferParser.cjs');
 
 let mainWindow = null;
 let snifferWindow = null;
@@ -178,79 +183,235 @@ async function startEmbeddedServer() {
 
 // ============================================================
 // Built-in Web Sniffer Window (Zero external tools / Python!)
-// Captures real .m3u8 / .mp4 / .m4s / audio streams + Cookie/Referer
-// and supports automated multi-point seek & audio capture for DRM pages.
+// Captures real .m3u8 / inline #EXTM3U / .mp4 / .m4s / audio streams + Cookie/Referer
+// via BOTH webRequest AND Chrome DevTools Protocol (CDP Network response body inspection
+// for Tencent proxyhttp/vinfo, iQIYI dash, Youku ups, MangoTV vod.do, Bilibili playurl),
+// plus direct in-page <video>.captureStream() digital PCM capture for spot audio matching!
 // ============================================================
 
-const AD_OR_NOISE_URL_RE =
-  /(?:doubleclick|googlesyndication|google-analytics|t\.l\.qq\.com|lives\.l\.qq\.com|cupid\.iqiyi\.com|msg\.71\.am|valf\.atm\.youku\.com|log\.mgtv\.com|data\.bilibili\.com|\/ad\/|\/ads\/|advert|beacon|report|telemetry|poster|thumb|\.(?:png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|vtt|srt|ass|xml)(?:\?|$))/i;
+function postInlinePlaylistToLocalServer(m3u8Content) {
+  return new Promise((resolve) => {
+    try {
+      const payload = Buffer.from(JSON.stringify({ content: m3u8Content }), 'utf8');
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: activePort,
+          path: '/api/video/inline-playlist',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': payload.length,
+          },
+          timeout: 4000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            try {
+              const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              resolve(data && data.ok && data.url ? String(data.url) : null);
+            } catch {
+              resolve(null);
+            }
+          });
+        }
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.write(payload);
+      req.end();
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
-const SUSPECTED_AD_OR_SHORT_RE =
-  /(?:ugchsy\.gtimg\.com|vmind\.qqvideo\.tc\.qq\.com|\/gzc_\d+_|preview|trailer|ad_|opening_ad|short_video|ugcvlive)/i;
-
-function classifyMediaStream(url, contentType) {
-  if (!url || !/^https?:\/\//i.test(url)) return null;
-  if (AD_OR_NOISE_URL_RE.test(url)) return null;
-
-  const lowerUrl = url.toLowerCase();
-  const lowerCt = String(contentType || '').toLowerCase();
-  const isSuspectedShort = SUSPECTED_AD_OR_SHORT_RE.test(lowerUrl);
-
-  // 1. HLS playlists (.m3u8 extension OR m3u8 anywhere in path/query OR mpegurl content-type)
-  const isM3u8 =
-    /\.m3u8(?:\?|$|#)/i.test(lowerUrl) ||
-    /[/?&=]m3u8(?:[/?&=]|$)/i.test(lowerUrl) ||
-    lowerCt.includes('mpegurl') ||
-    lowerCt.includes('vnd.apple.mpegurl') ||
-    (/hls|playlist|manifest/i.test(lowerUrl) && (lowerCt.includes('text/plain') || lowerCt.includes('mpegurl')));
-  if (isM3u8) {
-    return {
-      kind: 'hls',
-      label: isSuspectedShort ? 'HLS（疑似短片/广告）' : 'HLS (.m3u8 正片流)',
-      score: isSuspectedShort ? 58 : 112,
-    };
+function attachSnifferCdpInspector(win, snifferSession) {
+  if (!win || win.isDestroyed()) return;
+  const dbg = win.webContents.debugger;
+  try {
+    if (!dbg.isAttached()) {
+      dbg.attach('1.3');
+    }
+  } catch {
+    return;
   }
 
-  // 2. DASH manifests (.mpd)
-  const isDashMpd = /\.mpd(?:\?|$|#)/i.test(lowerUrl) || lowerCt.includes('dash+xml');
-  if (isDashMpd) {
-    return { kind: 'dash', label: 'DASH (.mpd)', score: 86 };
-  }
+  const cdpMetaMap = new Map();
 
-  // 3. Pure audio tracks (Bilibili DASH 302xx.m4s, audio/*, m4a/aac/mp3)
-  const isAudioStream =
-    lowerCt.startsWith('audio/') ||
-    /\.(?:m4a|aac|mp3|ogg|opus)(?:\?|$|#)/i.test(lowerUrl) ||
-    (/\.m4s(?:\?|$|#)/i.test(lowerUrl) && /(?:302\d\d|audio)/i.test(lowerUrl));
-  if (isAudioStream) {
-    return { kind: 'audio', label: '纯音轨流（极速）', score: 108 };
-  }
+  dbg
+    .sendCommand('Network.enable', {
+      maxResourceBufferSize: 8 * 1024 * 1024,
+      maxTotalBufferSize: 32 * 1024 * 1024,
+    })
+    .catch(() => {});
 
-  // 4. MP4 / fMP4 streams (deprioritize known Tencent/platform pre-roll ads & tiny trailers)
-  const isMp4 =
-    /\.mp4(?:\?|$|#)/i.test(lowerUrl) ||
-    lowerCt.includes('video/mp4') ||
-    lowerCt.includes('video/quicktime');
-  if (isMp4) {
-    return {
-      kind: 'mp4',
-      label: isSuspectedShort ? '疑似广告/短片 MP4' : 'MP4 直链',
-      score: isSuspectedShort ? 38 : 88,
-    };
-  }
+  const onMessage = async (_event, method, params) => {
+    try {
+      if (method === 'Network.requestWillBeSent') {
+        const reqId = params?.requestId;
+        const reqUrl = params?.request?.url || '';
+        const reqHeaders = params?.request?.headers || {};
+        if (reqId && /^https?:\/\//i.test(reqUrl)) {
+          if (cdpMetaMap.size > 500) {
+            const firstKey = cdpMetaMap.keys().next().value;
+            if (firstKey !== undefined) cdpMetaMap.delete(firstKey);
+          }
+          cdpMetaMap.set(reqId, {
+            url: reqUrl,
+            referer: getHeaderCaseInsensitive(reqHeaders, 'referer'),
+            origin: getHeaderCaseInsensitive(reqHeaders, 'origin'),
+            cookie: getHeaderCaseInsensitive(reqHeaders, 'cookie'),
+            userAgent: getHeaderCaseInsensitive(reqHeaders, 'user-agent') || DESKTOP_CHROME_UA,
+            contentType: '',
+            contentLength: 0,
+            status: 0,
+          });
+        }
+        return;
+      }
 
-  // 5. FLV streams
-  const isFlv = /\.flv(?:\?|$|#)/i.test(lowerUrl) || lowerCt.includes('video/x-flv');
-  if (isFlv) {
-    return { kind: 'flv', label: isSuspectedShort ? '疑似短片 FLV' : 'FLV 流', score: isSuspectedShort ? 40 : 82 };
-  }
+      if (method === 'Network.responseReceived') {
+        const reqId = params?.requestId;
+        const resp = params?.response;
+        if (!reqId || !resp) return;
+        const prev = cdpMetaMap.get(reqId) || {
+          url: resp.url || '',
+          referer: '',
+          origin: '',
+          cookie: '',
+          userAgent: DESKTOP_CHROME_UA,
+        };
+        const respHeaders = resp.headers || {};
+        const contentType =
+          getHeaderCaseInsensitive(respHeaders, 'content-type') || resp.mimeType || '';
+        const contentLength = Number(getHeaderCaseInsensitive(respHeaders, 'content-length') || '0');
+        cdpMetaMap.set(reqId, {
+          ...prev,
+          url: resp.url || prev.url,
+          contentType,
+          contentLength,
+          status: Number(resp.status || 0),
+        });
+        return;
+      }
 
-  // 6. Generic video/* streams (exclude individual tiny .ts segments)
-  if (lowerCt.startsWith('video/') && !lowerCt.includes('mp2t')) {
-    return { kind: 'video', label: isSuspectedShort ? '疑似短片流' : '视频流', score: isSuspectedShort ? 36 : 74 };
-  }
+      if (method === 'Network.loadingFailed') {
+        if (params?.requestId) cdpMetaMap.delete(params.requestId);
+        return;
+      }
 
-  return null;
+      if (method === 'Network.loadingFinished') {
+        const reqId = params?.requestId;
+        if (!reqId) return;
+        const meta = cdpMetaMap.get(reqId);
+        cdpMetaMap.delete(reqId);
+        if (!meta || (meta.status && meta.status >= 400)) return;
+        const encodedLen = Number(params?.encodedDataLength || meta.contentLength || 0);
+        if (!shouldInspectResponseBody(meta.url, meta.contentType, encodedLen)) return;
+        if (!win || win.isDestroyed() || !dbg.isAttached()) return;
+
+        let bodyObj;
+        try {
+          bodyObj = await dbg.sendCommand('Network.getResponseBody', { requestId: reqId });
+        } catch {
+          return;
+        }
+        if (!bodyObj || typeof bodyObj.body !== 'string') return;
+        const bodyText = bodyObj.base64Encoded
+          ? Buffer.from(bodyObj.body, 'base64').toString('utf8')
+          : bodyObj.body;
+
+        const candidates = extractStreamsFromNetworkBody({
+          url: meta.url,
+          contentType: meta.contentType,
+          body: bodyText,
+        });
+        if (!candidates || candidates.length === 0) return;
+
+        const pageUrl = win && !win.isDestroyed() ? win.webContents.getURL() || '' : '';
+        const pageTitle = win && !win.isDestroyed() ? win.webContents.getTitle() || '' : '';
+
+        // Fetch session cookies for the page/stream once so FFmpeg gets full VIP/login auth
+        let sessionCookie = meta.cookie || '';
+        if (!sessionCookie && (pageUrl || meta.url)) {
+          try {
+            const cList = await snifferSession.cookies.get({ url: pageUrl || meta.url });
+            if (Array.isArray(cList) && cList.length > 0) {
+              sessionCookie = cList.map((c) => `${c.name}=${c.value}`).join('; ');
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        for (const cand of candidates) {
+          let streamUrl = cand.url || '';
+          if (!streamUrl && cand.inlineM3u8) {
+            const hostedUrl = await postInlinePlaylistToLocalServer(cand.inlineM3u8);
+            if (!hostedUrl) continue;
+            streamUrl = hostedUrl;
+          }
+          if (!streamUrl) continue;
+
+          const normalizedKey = streamUrl.split('#')[0];
+          const prev = sniffedStreamMap.get(normalizedKey);
+          const nextScore = Math.max(prev?.score || 0, cand.score + (sessionCookie ? 3 : 0));
+
+          sniffedStreamMap.set(normalizedKey, {
+            id: normalizedKey,
+            url: streamUrl,
+            kind: cand.kind,
+            label: cand.label,
+            score: nextScore,
+            contentType:
+              cand.kind === 'hls'
+                ? 'application/vnd.apple.mpegurl'
+                : meta.contentType || prev?.contentType || '',
+            referer: meta.referer || pageUrl || prev?.referer || '',
+            origin:
+              meta.origin ||
+              (pageUrl ? (() => { try { return new URL(pageUrl).origin; } catch { return ''; } })() : '') ||
+              prev?.origin ||
+              '',
+            cookie: sessionCookie || prev?.cookie || '',
+            userAgent: meta.userAgent || prev?.userAgent || DESKTOP_CHROME_UA,
+            pageUrl,
+            pageTitle,
+            durationSec: cand.durationSec || prev?.durationSec || undefined,
+            drmType: cand.drmType || prev?.drmType || undefined,
+            sourceTag: cand.sourceTag || prev?.sourceTag || undefined,
+            detectedAt: Date.now(),
+          });
+        }
+
+        if (sniffedStreamMap.size > 60) {
+          const entries = Array.from(sniffedStreamMap.entries()).sort(
+            (a, b) => b[1].score - a[1].score || b[1].detectedAt - a[1].detectedAt
+          );
+          sniffedStreamMap = new Map(entries.slice(0, 60));
+        }
+        scheduleEmitSniffedStreams();
+      }
+    } catch {
+      // Never let CDP inspection errors disrupt playback
+    }
+  };
+
+  dbg.on('message', onMessage);
+  win.once('closed', () => {
+    try {
+      dbg.removeListener('message', onMessage);
+      if (dbg.isAttached()) dbg.detach();
+    } catch {
+      // ignore
+    }
+  });
 }
 
 function getHeaderCaseInsensitive(headers, targetName) {
@@ -472,6 +633,7 @@ async function openOrNavigateWebSniffer(targetUrl, windowTitle) {
       },
     });
     snifferWindow.webContents.setUserAgent(DESKTOP_CHROME_UA);
+    attachSnifferCdpInspector(snifferWindow, snifferSession);
 
     // Keep popups inside the same sniffer window (e.g., clicking an episode on Tencent/iQIYI)
     snifferWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -669,6 +831,279 @@ function registerIpcHandlers() {
       ok: true,
       sourceName: snifferWindow.getTitle() || 'DanmuBox 内置网播嗅探窗口',
     };
+  });
+
+  // Direct in-page digital PCM audio capture from <video>.captureStream() inside snifferWindow!
+  // Zero macOS Screen Recording permission needed, immune to speaker mute & loopback silence bugs,
+  // and captures exact `video.currentTime` at the exact millisecond non-silent audio starts!
+  ipcMain.handle('danmubox:capture-web-video-audio', async (_event, opts) => {
+    if (!snifferWindow || snifferWindow.isDestroyed()) {
+      return { ok: false, reason: 'window_closed', error: '内置网播窗口未打开' };
+    }
+    const durationSec = Math.max(5, Math.min(18, Math.round(Number(opts?.durationSec) || 8)));
+    const waitForSoundMaxSec = Math.max(2, Math.min(16, Math.round(Number(opts?.waitForSoundMaxSec) || 8)));
+
+    try {
+      const result = await snifferWindow.webContents.executeJavaScript(`(async () => {
+        const pickBestVideo = () => {
+          const videos = Array.from(document.querySelectorAll('video'));
+          if (videos.length === 0) return null;
+          return videos.sort((a, b) => {
+            const durA = Number.isFinite(a.duration) ? a.duration : 0;
+            const durB = Number.isFinite(b.duration) ? b.duration : 0;
+            const areaA = (a.clientWidth || 0) * (a.clientHeight || 0);
+            const areaB = (b.clientWidth || 0) * (b.clientHeight || 0);
+            return (durB > 60 ? 1e9 : 0) + areaB - ((durA > 60 ? 1e9 : 0) + areaA);
+          })[0];
+        };
+
+        const v = pickBestVideo();
+        if (!v) return { ok: false, reason: 'no_video', error: '未检测到网页 video 播放器' };
+
+        const capFn = v.captureStream || v.mozCaptureStream;
+        if (typeof capFn !== 'function') {
+          return { ok: false, reason: 'unsupported', error: '当前页面播放器不支持 captureStream' };
+        }
+
+        if (v.paused) {
+          try { await v.play(); } catch {}
+        }
+
+        let stream;
+        try {
+          stream = capFn.call(v);
+        } catch (err) {
+          return { ok: false, reason: 'capture_error', error: String(err && err.message || err) };
+        }
+
+        const audioTracks = stream ? stream.getAudioTracks() : [];
+        if (!audioTracks || audioTracks.length === 0) {
+          return { ok: false, reason: 'no_audio_track', error: 'captureStream 未包含音轨' };
+        }
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return { ok: false, reason: 'no_webaudio', error: '不支持 Web Audio' };
+
+        const audioCtx = new AudioCtx();
+        if (audioCtx.state === 'suspended') {
+          try { await audioCtx.resume(); } catch {}
+        }
+        const sampleRate = audioCtx.sampleRate || 48000;
+        const audioOnlyStream = new MediaStream([audioTracks[0]]);
+        const source = audioCtx.createMediaStreamSource(audioOnlyStream);
+        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        const silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
+
+        const durationSec = ${durationSec};
+        const waitForSoundMaxSec = ${waitForSoundMaxSec};
+        const targetSamples = Math.round(sampleRate * durationSec);
+        const pcmChunks = [];
+        let totalSamples = 0;
+        let recordingStarted = false;
+        let startVideoTimeSec = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+        let initialVideoTimeSec = startVideoTimeSec;
+        let maxRmsSeen = 0;
+        let failReason = '';
+
+        await new Promise((resolve) => {
+          let finished = false;
+          let waitTimer = null;
+          let recTimer = null;
+          const finish = (reason) => {
+            if (finished) return;
+            finished = true;
+            if (reason) failReason = reason;
+            if (waitTimer) clearTimeout(waitTimer);
+            if (recTimer) clearTimeout(recTimer);
+            resolve();
+          };
+
+          waitTimer = setTimeout(() => {
+            if (!recordingStarted) finish(maxRmsSeen < 0.0004 ? 'drm_or_silent' : 'timeout_sound');
+          }, waitForSoundMaxSec * 1000);
+
+          processor.onaudioprocess = (ev) => {
+            if (finished) return;
+            const input = ev.inputBuffer.getChannelData(0);
+            let sumSq = 0;
+            for (let i = 0; i < input.length; i += 4) sumSq += input[i] * input[i];
+            const rms = Math.sqrt(sumSq / Math.max(1, Math.ceil(input.length / 4)));
+            if (rms > maxRmsSeen) maxRmsSeen = rms;
+
+            if (!recordingStarted) {
+              // Fast DRM detection: if video clock has genuinely advanced >= 1.8s while playing unmuted
+              // yet captureStream yields pure digital zero (maxRms < 0.0002), it's EME/DRM-protected!
+              const curT = Number.isFinite(v.currentTime) ? v.currentTime : initialVideoTimeSec;
+              if (!v.paused && v.readyState >= 3 && (curT - initialVideoTimeSec) >= 1.8 && maxRmsSeen < 0.0002) {
+                finish('drm_or_silent');
+                return;
+              }
+              if (rms < 0.0018) return;
+              recordingStarted = true;
+              startVideoTimeSec = Number.isFinite(v.currentTime) ? v.currentTime : initialVideoTimeSec;
+              if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+              recTimer = setTimeout(() => finish(''), (durationSec + 2) * 1000);
+            }
+
+            const copy = new Float32Array(input.length);
+            copy.set(input);
+            pcmChunks.push(copy);
+            totalSamples += copy.length;
+            if (totalSamples >= targetSamples) finish('');
+          };
+
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+        });
+
+        const endVideoTimeSec = Number.isFinite(v.currentTime) ? v.currentTime : startVideoTimeSec;
+        try {
+          source.disconnect();
+          processor.disconnect();
+          silentGain.disconnect();
+          await audioCtx.close();
+        } catch {}
+
+        if (failReason) {
+          return { ok: false, reason: failReason, maxRms: maxRmsSeen };
+        }
+        if (totalSamples < sampleRate * 3) {
+          return { ok: false, reason: 'too_short', maxRms: maxRmsSeen };
+        }
+
+        // Merge PCM & compute exact 4Hz 8-band spectral bins (1:1 identical to streamingAudioDemuxer.ts & server.ts!)
+        const pcm = new Float32Array(totalSamples);
+        let off = 0;
+        for (const c of pcmChunks) { pcm.set(c, off); off += c.length; }
+
+        const FFT_SIZE = 512;
+        const HANN = new Float32Array(FFT_SIZE);
+        for (let i = 0; i < FFT_SIZE; i++) HANN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+        const EDGES = [80, 170, 310, 520, 860, 1380, 2100, 3000, 3950];
+        const fftStride = Math.max(1, Math.round(sampleRate / 8000));
+        const effSr = sampleRate / fftStride;
+        const hzPerBin = effSr / FFT_SIZE;
+        const bStart = [], bEnd = [];
+        for (let b = 0; b < 8; b++) {
+          const s = Math.max(1, Math.floor(EDGES[b] / hzPerBin));
+          const e = Math.min(FFT_SIZE / 2 - 1, Math.max(s + 1, Math.ceil(EDGES[b + 1] / hzPerBin)));
+          bStart.push(s); bEnd.push(e);
+        }
+
+        const real = new Float32Array(FFT_SIZE);
+        const imag = new Float32Array(FFT_SIZE);
+        const fft512 = () => {
+          for (let i = 1, j = 0; i < FFT_SIZE; i++) {
+            let bit = FFT_SIZE >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) {
+              const tr = real[i]; real[i] = real[j]; real[j] = tr;
+              const ti = imag[i]; imag[i] = imag[j]; imag[j] = ti;
+            }
+          }
+          for (let len = 2; len <= FFT_SIZE; len <<= 1) {
+            const ang = (-2 * Math.PI) / len;
+            const wlenR = Math.cos(ang), wlenI = Math.sin(ang);
+            for (let i = 0; i < FFT_SIZE; i += len) {
+              let wR = 1, wI = 0;
+              const half = len >> 1;
+              for (let j = 0; j < half; j++) {
+                const uR = real[i + j], uI = imag[i + j];
+                const vR = real[i + j + half] * wR - imag[i + j + half] * wI;
+                const vI = real[i + j + half] * wI + imag[i + j + half] * wR;
+                real[i + j] = uR + vR; imag[i + j] = uI + vI;
+                real[i + j + half] = uR - vR; imag[i + j + half] = uI - vI;
+                const nWR = wR * wlenR - wI * wlenI;
+                wI = wR * wlenI + wI * wlenR;
+                wR = nWR;
+              }
+            }
+          }
+        };
+
+        const samplesPerBin = Math.max(128, Math.round(sampleRate * 0.25));
+        const binCount = Math.floor(pcm.length / samplesPerBin);
+        const bins = [];
+        let prevBands = null;
+        for (let b = 0; b < binCount; b++) {
+          const start = b * samplesPerBin;
+          let sqSum = 0, rmsN = 0;
+          const rmsStride = Math.max(1, Math.floor(samplesPerBin / 600));
+          for (let i = start; i < start + samplesPerBin; i += rmsStride) {
+            const x = pcm[i]; sqSum += x * x; rmsN++;
+          }
+          const rms = rmsN > 0 ? Math.sqrt(sqSum / rmsN) : 0;
+
+          const bandEnergy = new Float64Array(8);
+          const winStarts = [start, Math.max(start, start + Math.floor(samplesPerBin * 0.45))];
+          for (const ws of winStarts) {
+            for (let k = 0; k < FFT_SIZE; k++) {
+              const baseIdx = ws + k * fftStride;
+              let val = 0;
+              if (baseIdx < pcm.length) {
+                if (fftStride === 1) {
+                  val = pcm[baseIdx];
+                } else {
+                  const endIdx = Math.min(pcm.length, baseIdx + fftStride);
+                  let acc = 0;
+                  for (let m = baseIdx; m < endIdx; m++) acc += pcm[m];
+                  val = acc / (endIdx - baseIdx);
+                }
+              }
+              real[k] = val * HANN[k];
+              imag[k] = 0;
+            }
+            fft512();
+            for (let band = 0; band < 8; band++) {
+              let sumMag = 0;
+              for (let f = bStart[band]; f < bEnd[band]; f++) {
+                sumMag += Math.sqrt(real[f] * real[f] + imag[f] * imag[f]);
+              }
+              bandEnergy[band] += sumMag / Math.max(1, bEnd[band] - bStart[band]);
+            }
+          }
+
+          const bands = [];
+          for (let band = 0; band < 8; band++) {
+            bands.push(Math.round(Math.log1p((bandEnergy[band] / winStarts.length) * 4) * 1000) / 1000);
+          }
+          let flux = 0;
+          if (prevBands) {
+            for (let band = 0; band < 8; band++) {
+              const d = bands[band] - prevBands[band];
+              if (d > 0) flux += d;
+            }
+          }
+          prevBands = bands;
+          bins.push({
+            t: Math.round(b * 0.25 * 100) / 100,
+            rms: Math.round(rms * 10000) / 10000,
+            flux: Math.round(flux * 1000) / 1000,
+            bands,
+          });
+        }
+
+        return {
+          ok: true,
+          method: 'in-page-captureStream',
+          bins,
+          actualDurSec: Math.round((totalSamples / sampleRate) * 10) / 10,
+          startVideoTimeSec: Math.round(startVideoTimeSec * 10) / 10,
+          endVideoTimeSec: Math.round(endVideoTimeSec * 10) / 10,
+          maxRms: Math.round(maxRmsSeen * 10000) / 10000,
+        };
+      })()`);
+      return result || { ok: false, reason: 'unknown', error: '网页直采失败' };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'exec_error',
+        error: err instanceof Error ? err.message : '执行网页直采音频失败',
+      };
+    }
   });
 }
 

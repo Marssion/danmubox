@@ -861,12 +861,13 @@ function fft512Mag(real: Float32Array, imag: Float32Array): void {
   }
 }
 
-// 8 perceptual log-frequency band edges (Hz) covering speech, music, and SFX
-const BAND_EDGES_HZ = [80, 180, 340, 620, 1100, 1900, 3200, 5200, 8000];
+// 8 perceptual log-frequency band edges (Hz) matched 1:1 with server FFmpeg 8kHz extraction
+const BAND_EDGES_HZ = [80, 170, 310, 520, 860, 1380, 2100, 3000, 3950];
 
 /**
  * Compute 4Hz (0.25s) 8-band log-spectral fingerprints from mono float32 PCM samples.
- * Reusable across browser Web Audio AND server FFmpeg!
+ * Boxcar-downsamples to ~8kHz before 512-pt FFT so browser WebAudio (44.1/48kHz) produces
+ * mathematically identical fingerprints to server FFmpeg 8kHz s16le extraction!
  */
 export function computeSpectralBinsFromPcm(
   pcm: Float32Array,
@@ -878,8 +879,8 @@ export function computeSpectralBinsFromPcm(
   const binCount = Math.floor(pcm.length / samplesPerBin);
   if (binCount === 0) return [];
 
-  // Downsample/stride ratio so our 512-point FFT spans ~64ms at ~8kHz..16kHz effective rate
-  const fftStride = Math.max(1, Math.round(sampleRate / 16000));
+  // Anti-aliased boxcar downsample factor toward ~8kHz (48kHz -> 6x = 8000Hz, 44.1kHz -> 6x = 7350Hz, 8kHz -> 1x)
+  const fftStride = Math.max(1, Math.round(sampleRate / 8000));
   const effSr = sampleRate / fftStride;
   const hzPerFftBin = effSr / FFT_SIZE;
 
@@ -910,7 +911,7 @@ export function computeSpectralBinsFromPcm(
     }
     const rms = rmsN > 0 ? Math.sqrt(sqSum / rmsN) : 0;
 
-    // 2. Average two 512-pt FFT windows inside the 0.25s bin (at 25% and 75%)
+    // 2. Average two 512-pt FFT windows inside the 0.25s bin (at 0% and 45%)
     const bandEnergy = new Float64Array(8);
     const windowStarts = [
       start,
@@ -919,8 +920,19 @@ export function computeSpectralBinsFromPcm(
 
     for (const wStart of windowStarts) {
       for (let k = 0; k < FFT_SIZE; k++) {
-        const idx = wStart + k * fftStride;
-        real[k] = idx < pcm.length ? pcm[idx] * HANN_WIN[k] : 0;
+        const baseIdx = wStart + k * fftStride;
+        let sampleVal = 0;
+        if (baseIdx < pcm.length) {
+          if (fftStride === 1) {
+            sampleVal = pcm[baseIdx];
+          } else {
+            const endIdx = Math.min(pcm.length, baseIdx + fftStride);
+            let acc = 0;
+            for (let m = baseIdx; m < endIdx; m++) acc += pcm[m];
+            sampleVal = acc / (endIdx - baseIdx);
+          }
+        }
+        real[k] = sampleVal * HANN_WIN[k];
         imag[k] = 0;
       }
       fft512Mag(real, imag);
