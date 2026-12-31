@@ -1422,71 +1422,150 @@ export function VideoDiffView({
       await electronBridge.prepareAutoAudioCapture();
       audioStream = await openDisplayAudioStream();
 
+      const waitForPlayerAdvancing = async (
+        pointIdx: number,
+        totalPts: number,
+        targetSec: number,
+        maxWaitMs = 16000
+      ): Promise<number | null> => {
+        const deadline = Date.now() + maxWaitMs;
+        let baselineTime: number | null = null;
+        let nudgedPlay = false;
+
+        while (Date.now() < deadline) {
+          if (autoMultiAbortRef.current) return null;
+          await new Promise((r) => setTimeout(r, 380));
+          if (autoMultiAbortRef.current) return null;
+
+          const cur = await electronBridge.getWebPlayerStatus().catch(() => null);
+          if (!cur || !cur.open || !cur.found) continue;
+
+          if (cur.paused && !nudgedPlay) {
+            nudgedPlay = true;
+            await electronBridge.controlWebPlayer({ type: 'play' }).catch(() => {});
+            continue;
+          }
+
+          const ready = (cur.readyState ?? 0) >= 3;
+          const nearTarget = Math.abs(cur.currentTime - targetSec) <= 35;
+
+          if (ready && !cur.paused && nearTarget) {
+            if (baselineTime === null) {
+              baselineTime = cur.currentTime;
+            } else if (cur.currentTime - baselineTime >= 0.35) {
+              // Confirmed: player finished buffering and playback clock is genuinely advancing!
+              return Math.round(cur.currentTime * 10) / 10;
+            }
+          }
+
+          const elapsedSec = Math.round((maxWaitMs - (deadline - Date.now())) / 1000);
+          setSpotStatusText(
+            `[自动 ${pointIdx + 1}/${totalPts}] 等待网播 ${formatDurationClock(targetSec)} 加载缓冲完成（已等 ${elapsedSec}s，缓冲完成才会开始倒计时）...`
+          );
+        }
+        return null;
+      };
+
       const collectedAnchors: WebTabSpotAnchor[] = [];
+      let skippedPoints = 0;
+
       for (let i = 0; i < uniqueTargets.length; i++) {
         if (autoMultiAbortRef.current) break;
         const targetSec = uniqueTargets[i];
         setSpotStatusText(
-          `[自动 ${i + 1}/${uniqueTargets.length}] 正在跳转至网播 ${formatDurationClock(targetSec)} 并缓冲...`
+          `[自动 ${i + 1}/${uniqueTargets.length}] 正在跳转至网播 ${formatDurationClock(targetSec)} 并等待加载完成...`
         );
         await electronBridge.controlWebPlayer({ type: 'seek', timeSec: targetSec });
 
-        // Allow 1.6s for online stream seek & audio buffer to stabilize
-        await new Promise((r) => setTimeout(r, 1600));
+        const readyOnlineSec = await waitForPlayerAdvancing(i, uniqueTargets.length, targetSec, 16000);
         if (autoMultiAbortRef.current) break;
+        if (readyOnlineSec === null) {
+          skippedPoints++;
+          continue;
+        }
 
-        const curStatus = await electronBridge.getWebPlayerStatus().catch(() => null);
-        const actualOnlineSec =
-          curStatus?.found && Number.isFinite(curStatus.currentTime) && curStatus.currentTime > 0
-            ? Math.round(curStatus.currentTime * 10) / 10
-            : targetSec;
+        let actualOnlineSec = readyOnlineSec;
         setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
 
-        const { bins: snippetBins, actualDurSec } = await recordAudioSnippetFromStream(
-          audioStream,
-          7,
-          (secLeft) => {
-            setSpotCountdownSec(secLeft);
-            setSpotStatusText(
-              `[自动 ${i + 1}/${uniqueTargets.length}] 内录网播 ${formatDurationClock(Math.round(actualOnlineSec))} 声音（剩余 ${secLeft}s）...`
-            );
-          }
-        );
-        setSpotCountdownSec(null);
-        if (autoMultiAbortRef.current) break;
+        try {
+          const { bins: snippetBins, actualDurSec } = await recordAudioSnippetFromStream(
+            audioStream,
+            7,
+            (secLeft) => {
+              setSpotCountdownSec(secLeft);
+              setSpotStatusText(
+                `[自动 ${i + 1}/${uniqueTargets.length}] 检测到声音，内录网播 ${formatDurationClock(Math.round(actualOnlineSec))}（剩余 ${secLeft}s）...`
+              );
+            },
+            {
+              waitForSoundMaxSec: 10,
+              shouldAbort: () => autoMultiAbortRef.current,
+              onWaitingForSound: (waitedSec) => {
+                setSpotCountdownSec(null);
+                setSpotStatusText(
+                  `[自动 ${i + 1}/${uniqueTargets.length}] 等待网播输出声音（已等 ${waitedSec}s，出声后才开始 7 秒倒计时）...`
+                );
+              },
+              onSoundStarted: () => {
+                // Re-read exact video clock the instant audio begins
+                void electronBridge
+                  .getWebPlayerStatus()
+                  .then((stNow) => {
+                    if (stNow?.found && Number.isFinite(stNow.currentTime) && stNow.currentTime > 0) {
+                      actualOnlineSec = Math.round(stNow.currentTime * 10) / 10;
+                      setSpotOnlineTimeText(formatDurationClock(Math.round(actualOnlineSec)));
+                    }
+                  })
+                  .catch(() => {});
+              },
+            }
+          );
+          setSpotCountdownSec(null);
+          if (autoMultiAbortRef.current) break;
 
-        setSpotStatusText(
-          `[自动 ${i + 1}/${uniqueTargets.length}] 正在与本地视频 B 声纹进行毫秒级比对...`
-        );
-        const match = matchAudioSnippetAgainstTrack(snippetBins, localTrack.bins);
-        if (match && match.confidence >= 0.35) {
-          const deltaSec = Math.round((match.matchedTimeSec - actualOnlineSec) * 10) / 10;
-          collectedAnchors.push({
-            id: `auto-${Date.now().toString(36)}-${i}`,
-            onlineTimeSec: actualOnlineSec,
-            matchedLocalTimeSec: match.matchedTimeSec,
-            deltaSec,
-            confidence: match.confidence,
-            durationCapturedSec: actualDurSec,
-          });
-          const sorted = [...collectedAnchors].sort((a, b) => a.onlineTimeSec - b.onlineTimeSec);
-          setSpotAnchors(sorted);
-          const synthesized = buildDiffReportFromSpotAnchors({
-            anchors: sorted,
-            durationA: totalDurA,
-            durationB: localTrack.durationSec,
-          });
-          setReport(synthesized);
-          setActiveDeltaLabel(synthesized.recommendedAlignConfig.headOffsetSec || 0);
-          if (synthesized.diffEvents.length > 0) {
-            setSelectedEventId(synthesized.diffEvents[0].id);
+          setSpotStatusText(
+            `[自动 ${i + 1}/${uniqueTargets.length}] 正在与本地视频 B 声纹进行毫秒级比对...`
+          );
+          const match = matchAudioSnippetAgainstTrack(snippetBins, localTrack.bins);
+          if (match && match.confidence >= 0.35) {
+            const deltaSec = Math.round((match.matchedTimeSec - actualOnlineSec) * 10) / 10;
+            collectedAnchors.push({
+              id: `auto-${Date.now().toString(36)}-${i}`,
+              onlineTimeSec: actualOnlineSec,
+              matchedLocalTimeSec: match.matchedTimeSec,
+              deltaSec,
+              confidence: match.confidence,
+              durationCapturedSec: actualDurSec,
+            });
+            const sorted = [...collectedAnchors].sort((a, b) => a.onlineTimeSec - b.onlineTimeSec);
+            setSpotAnchors(sorted);
+            const synthesized = buildDiffReportFromSpotAnchors({
+              anchors: sorted,
+              durationA: totalDurA,
+              durationB: localTrack.durationSec,
+            });
+            setReport(synthesized);
+            setActiveDeltaLabel(synthesized.recommendedAlignConfig.headOffsetSec || 0);
+            if (synthesized.diffEvents.length > 0) {
+              setSelectedEventId(synthesized.diffEvents[0].id);
+            }
+          } else {
+            skippedPoints++;
           }
+        } catch (ptErr) {
+          if (autoMultiAbortRef.current) break;
+          skippedPoints++;
+          const ptMsg = ptErr instanceof Error ? ptErr.message : '';
+          setSpotStatusText(
+            `[自动 ${i + 1}/${uniqueTargets.length}] 该点位跳过（${ptMsg || '缓冲超时或无声'}），继续下一点位...`
+          );
+          await new Promise((r) => setTimeout(r, 700));
         }
       }
 
       if (collectedAnchors.length > 0) {
         onNotify(
-          `自动多点听音对齐完成！成功锁定 ${collectedAnchors.length}/${uniqueTargets.length} 组声纹锚点，已自动生成弹幕校时规则`,
+          `自动多点听音对齐完成！成功锁定 ${collectedAnchors.length}/${uniqueTargets.length} 组声纹锚点${skippedPoints > 0 ? `（自动跳过 ${skippedPoints} 处静音/缓冲点）` : ''}，已生成弹幕校时规则`,
           'success'
         );
       } else {

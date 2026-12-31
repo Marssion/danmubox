@@ -32,15 +32,34 @@ let snifferEmitTimer = null;
 let pendingAutoCaptureDeadline = 0;
 
 function resolveBundledFfmpegPath() {
+  const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [
+    path.join(process.resourcesPath || '', 'ffmpeg-bin', exeName),
+    path.join(appRoot, 'node_modules', 'ffmpeg-static', exeName),
+    path.join(process.resourcesPath || '', 'app', 'node_modules', 'ffmpeg-static', exeName),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', exeName),
+    path.join(process.resourcesPath || '', exeName),
+  ];
   try {
     const ffmpegStatic = require('ffmpeg-static');
     if (typeof ffmpegStatic === 'string' && ffmpegStatic.trim()) {
-      const unpacked = ffmpegStatic.replace('app.asar', 'app.asar.unpacked');
-      if (fs.existsSync(unpacked)) return unpacked;
-      if (fs.existsSync(ffmpegStatic)) return ffmpegStatic;
+      candidates.unshift(ffmpegStatic.replace('app.asar', 'app.asar.unpacked'));
+      candidates.push(ffmpegStatic);
     }
   } catch {
     // optional fallback
+  }
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(p, 0o755);
+        } catch {
+          // ignore
+        }
+      }
+      return p;
+    }
   }
   return '';
 }
@@ -110,8 +129,14 @@ async function startEmbeddedServer() {
   const devEntry = path.join(appRoot, 'server.ts');
   const bundledFfmpeg = resolveBundledFfmpegPath();
 
+  const extraMacPath =
+    process.platform === 'darwin'
+      ? `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`
+      : process.env.PATH || '';
+
   const env = {
     ...process.env,
+    PATH: extraMacPath,
     NODE_ENV: 'production',
     PORT: String(activePort),
     DANMUBOX_DATA_DIR: process.env.DANMUBOX_DATA_DIR || userDataDir,
@@ -486,6 +511,9 @@ function registerIpcHandlers() {
         currentTime: 0,
         duration: 0,
         paused: true,
+        readyState: 0,
+        muted: false,
+        volume: 1,
         pageUrl: '',
         pageTitle: '',
       };
@@ -504,12 +532,15 @@ function registerIpcHandlers() {
           })[0];
         };
         const v = pickBestVideo();
-        if (!v) return { found: false, currentTime: 0, duration: 0, paused: true };
+        if (!v) return { found: false, currentTime: 0, duration: 0, paused: true, readyState: 0, muted: false, volume: 1 };
         return {
           found: true,
           currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
           duration: Number.isFinite(v.duration) ? v.duration : 0,
           paused: Boolean(v.paused),
+          readyState: Number.isFinite(v.readyState) ? v.readyState : 0,
+          muted: Boolean(v.muted),
+          volume: Number.isFinite(v.volume) ? v.volume : 1,
         };
       })()`);
       return {
@@ -518,6 +549,9 @@ function registerIpcHandlers() {
         currentTime: Number(status?.currentTime || 0),
         duration: Number(status?.duration || 0),
         paused: Boolean(status?.paused),
+        readyState: Number(status?.readyState || 0),
+        muted: Boolean(status?.muted),
+        volume: Number(status?.volume ?? 1),
         pageUrl: snifferWindow.webContents.getURL() || '',
         pageTitle: snifferWindow.webContents.getTitle() || '',
       };
@@ -528,6 +562,9 @@ function registerIpcHandlers() {
         currentTime: 0,
         duration: 0,
         paused: true,
+        readyState: 0,
+        muted: false,
+        volume: 1,
         pageUrl: snifferWindow.webContents.getURL() || '',
         pageTitle: snifferWindow.webContents.getTitle() || '',
       };
@@ -558,11 +595,13 @@ function registerIpcHandlers() {
           const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : target + 5;
           v.currentTime = Math.max(0, Math.min(dur - 1, target));
           v.muted = false;
+          if (v.volume < 0.35) v.volume = 0.85;
           if (v.paused) {
             try { v.play().catch(() => {}); } catch {}
           }
         } else if (act === 'play') {
           v.muted = false;
+          if (v.volume < 0.35) v.volume = 0.85;
           try { v.play().catch(() => {}); } catch {}
         } else if (act === 'pause') {
           try { v.pause(); } catch {}
@@ -572,6 +611,7 @@ function registerIpcHandlers() {
           currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
           duration: Number.isFinite(v.duration) ? v.duration : 0,
           paused: Boolean(v.paused),
+          readyState: Number.isFinite(v.readyState) ? v.readyState : 0,
         };
       })()`);
       return res || { ok: false, error: '控制播放器失败' };

@@ -31,6 +31,13 @@ files:
   - "!server.ts"
   - "!.github/**"
 
+extraResources:
+  - from: node_modules/ffmpeg-static
+    to: ffmpeg-bin
+    filter:
+      - ffmpeg
+      - ffmpeg.exe
+
 mac:
   category: public.app-category.utilities
   artifactName: "${productName}-${version}-mac-${arch}.${ext}"

@@ -2134,10 +2134,22 @@ export async function openDisplayAudioStream(): Promise<MediaStream> {
  * Record a short PCM snippet from an already-open MediaStream and compute 4Hz 8-band spectral bins.
  * Does NOT stop the underlying MediaStream so multi-point automated sampling can reuse it cleanly.
  */
+export interface RecordAudioSnippetOptions {
+  /** Max seconds to wait for non-silent audio before starting the countdown (0 = immediate) */
+  waitForSoundMaxSec?: number;
+  /** Called periodically while waiting for sound after buffering */
+  onWaitingForSound?: (waitedSec: number) => void;
+  /** Called once the exact moment real audio starts being recorded */
+  onSoundStarted?: () => void;
+  /** Optional abort check */
+  shouldAbort?: () => boolean;
+}
+
 export async function recordAudioSnippetFromStream(
   audioOnlyStream: MediaStream,
-  durationSec = 8,
-  onCountdown?: (secLeft: number) => void
+  durationSec = 10,
+  onCountdown?: (secLeft: number) => void,
+  options?: RecordAudioSnippetOptions
 ): Promise<{ bins: AudioSpectralBin[]; actualDurSec: number }> {
   const audioTracks = audioOnlyStream.getAudioTracks();
   if (audioTracks.length === 0 || audioTracks[0].readyState === 'ended') {
@@ -2145,16 +2157,38 @@ export async function recordAudioSnippetFromStream(
   }
 
   const clampedDur = Math.max(5, Math.min(20, Math.round(durationSec)));
-  const startMs = Date.now();
+  const waitForSoundMaxSec = Math.max(0, Math.min(20, options?.waitForSoundMaxSec ?? 0));
+  const waitStartedMs = Date.now();
+  let recordingStarted = waitForSoundMaxSec <= 0;
+  let recordStartMs = recordingStarted ? Date.now() : 0;
 
   let countdownTimer: number | null = null;
-  if (onCountdown) {
+  if (recordingStarted && onCountdown) {
+    onCountdown(clampedDur);
+  }
+
+  const startCountdownTicker = () => {
+    if (countdownTimer !== null || !onCountdown) return;
     onCountdown(clampedDur);
     countdownTimer = window.setInterval(() => {
-      const elapsed = (Date.now() - startMs) / 1000;
+      const elapsed = (Date.now() - recordStartMs) / 1000;
       const left = Math.max(0, Math.ceil(clampedDur - elapsed));
       onCountdown(left);
     }, 250);
+  };
+
+  if (recordingStarted) {
+    startCountdownTicker();
+  }
+
+  let waitTicker: number | null = null;
+  if (!recordingStarted && options?.onWaitingForSound) {
+    options.onWaitingForSound(0);
+    waitTicker = window.setInterval(() => {
+      if (recordingStarted) return;
+      const waited = Math.floor((Date.now() - waitStartedMs) / 1000);
+      options.onWaitingForSound?.(waited);
+    }, 400);
   }
 
   try {
@@ -2162,6 +2196,9 @@ export async function recordAudioSnippetFromStream(
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
     const sampleRate = audioCtx.sampleRate || 48000;
     const source = audioCtx.createMediaStreamSource(audioOnlyStream);
     const processor = audioCtx.createScriptProcessor(4096, 1, 1);
@@ -2171,18 +2208,72 @@ export async function recordAudioSnippetFromStream(
     const pcmChunks: Float32Array[] = [];
     let totalSamples = 0;
     const targetSamples = Math.round(sampleRate * clampedDur);
+    let timedOutWaitingSound = false;
+    let aborted = false;
 
     await new Promise<void>((resolve) => {
       let finished = false;
+      let recordSafetyTimer: number | null = null;
+      let waitSafetyTimer: number | null = null;
+
       const finish = () => {
         if (finished) return;
         finished = true;
+        if (recordSafetyTimer !== null) window.clearTimeout(recordSafetyTimer);
+        if (waitSafetyTimer !== null) window.clearTimeout(waitSafetyTimer);
         resolve();
       };
 
+      const beginRecordingNow = () => {
+        if (recordingStarted) return;
+        recordingStarted = true;
+        recordStartMs = Date.now();
+        if (waitTicker !== null) {
+          window.clearInterval(waitTicker);
+          waitTicker = null;
+        }
+        if (waitSafetyTimer !== null) {
+          window.clearTimeout(waitSafetyTimer);
+          waitSafetyTimer = null;
+        }
+        options?.onSoundStarted?.();
+        startCountdownTicker();
+        recordSafetyTimer = window.setTimeout(finish, (clampedDur + 2) * 1000);
+      };
+
+      if (recordingStarted) {
+        recordSafetyTimer = window.setTimeout(finish, (clampedDur + 2) * 1000);
+      } else {
+        waitSafetyTimer = window.setTimeout(() => {
+          if (!recordingStarted) {
+            timedOutWaitingSound = true;
+            finish();
+          }
+        }, waitForSoundMaxSec * 1000);
+      }
+
       processor.onaudioprocess = (ev) => {
         if (finished) return;
+        if (options?.shouldAbort?.()) {
+          aborted = true;
+          finish();
+          return;
+        }
         const input = ev.inputBuffer.getChannelData(0);
+
+        if (!recordingStarted) {
+          // Real-time RMS gate: wait until buffered playback actually outputs sound
+          let sumSq = 0;
+          for (let i = 0; i < input.length; i += 4) {
+            sumSq += input[i] * input[i];
+          }
+          const chunkRms = Math.sqrt(sumSq / Math.max(1, Math.ceil(input.length / 4)));
+          if (chunkRms < 0.0022) {
+            return;
+          }
+          beginRecordingNow();
+        }
+
         const copy = new Float32Array(input.length);
         copy.set(input);
         pcmChunks.push(copy);
@@ -2193,7 +2284,6 @@ export async function recordAudioSnippetFromStream(
       };
 
       audioTracks[0].addEventListener('ended', finish, { once: true });
-      window.setTimeout(finish, (clampedDur + 1.5) * 1000);
 
       source.connect(processor);
       processor.connect(silentGain);
@@ -2207,6 +2297,14 @@ export async function recordAudioSnippetFromStream(
       await audioCtx.close();
     } catch {
       // ignore
+    }
+
+    if (aborted) {
+      throw new Error('已取消声音采集');
+    }
+
+    if (timedOutWaitingSound) {
+      throw new Error('等待网播恢复声音超时（可能仍在缓冲或该点位为静音）');
     }
 
     if (totalSamples < sampleRate * 3) {
@@ -2239,6 +2337,10 @@ export async function recordAudioSnippetFromStream(
     if (countdownTimer !== null) {
       window.clearInterval(countdownTimer);
       countdownTimer = null;
+    }
+    if (waitTicker !== null) {
+      window.clearInterval(waitTicker);
+      waitTicker = null;
     }
   }
 }

@@ -21,6 +21,9 @@ export interface BuiltinWebPlayerStatus {
   currentTime: number;
   duration: number;
   paused: boolean;
+  readyState?: number;
+  muted?: boolean;
+  volume?: number;
   pageUrl: string;
   pageTitle: string;
 }

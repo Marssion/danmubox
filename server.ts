@@ -2321,31 +2321,77 @@ async function startServer() {
     return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
   }
 
-  function resolveFfmpegBinary(): { bin: string; bundled: boolean } {
-    const envPath = String(process.env.DANMUBOX_FFMPEG_PATH || '').trim();
-    if (envPath && fs.existsSync(envPath)) {
-      return { bin: envPath, bundled: true };
+  interface FfmpegCandidate {
+    bin: string;
+    bundled: boolean;
+    label: string;
+  }
+
+  function getFfmpegCandidates(): FfmpegCandidate[] {
+    const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+    const seen = new Set<string>();
+    const list: FfmpegCandidate[] = [];
+    const push = (bin: string | null | undefined, bundled: boolean, label: string, requireExists = true) => {
+      const cleaned = String(bin || '').trim();
+      if (!cleaned || seen.has(cleaned)) return;
+      if (requireExists && !fs.existsSync(cleaned)) return;
+      seen.add(cleaned);
+      list.push({ bin: cleaned, bundled, label });
+    };
+
+    // 1. Explicit env path passed by Electron main process
+    push(process.env.DANMUBOX_FFMPEG_PATH, true, 'env:DANMUBOX_FFMPEG_PATH', true);
+
+    // 2. Direct filesystem lookup relative to __dirname / cwd / resourcesPath (works even in bundled server.mjs)
+    const resourcesDir = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '';
+    const directPaths = [
+      resourcesDir ? path.join(resourcesDir, 'ffmpeg-bin', exeName) : '',
+      path.join(__dirname, '..', 'ffmpeg-bin', exeName),
+      path.join(__dirname, 'node_modules', 'ffmpeg-static', exeName),
+      path.join(process.cwd(), 'node_modules', 'ffmpeg-static', exeName),
+      resourcesDir ? path.join(resourcesDir, 'app', 'node_modules', 'ffmpeg-static', exeName) : '',
+      resourcesDir ? path.join(resourcesDir, 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', exeName) : '',
+      resourcesDir ? path.join(resourcesDir, exeName) : '',
+    ];
+    for (const p of directPaths) {
+      push(p, true, `bundled:${p}`, true);
     }
+
+    // 3. Node require('ffmpeg-static')
     try {
       const staticPath = nodeRequire('ffmpeg-static') as string | null;
       if (typeof staticPath === 'string' && staticPath.trim()) {
-        const unpacked = staticPath.replace('app.asar', 'app.asar.unpacked');
-        if (fs.existsSync(unpacked)) {
-          return { bin: unpacked, bundled: true };
-        }
-        if (fs.existsSync(staticPath)) {
-          return { bin: staticPath, bundled: true };
-        }
+        push(staticPath.replace('app.asar', 'app.asar.unpacked'), true, 'ffmpeg-static:unpacked', true);
+        push(staticPath, true, 'ffmpeg-static', true);
       }
     } catch {
-      // fall back to system PATH ffmpeg
+      // optional
     }
-    return { bin: 'ffmpeg', bundled: false };
+
+    // 4. Common macOS / Linux system locations (macOS GUI apps often omit /opt/homebrew/bin from PATH)
+    if (process.platform === 'darwin') {
+      push('/opt/homebrew/bin/ffmpeg', false, 'homebrew-arm64', true);
+      push('/usr/local/bin/ffmpeg', false, 'homebrew-x64', true);
+      push('/usr/bin/ffmpeg', false, 'system-usr-bin', true);
+    } else if (process.platform === 'linux') {
+      push('/usr/bin/ffmpeg', false, 'system-usr-bin', true);
+      push('/usr/local/bin/ffmpeg', false, 'system-usr-local', true);
+    }
+
+    // 5. System PATH fallback
+    push(exeName, false, 'PATH', false);
+    return list;
   }
 
-  const resolvedFfmpeg = resolveFfmpegBinary();
+  let activeFfmpeg: FfmpegCandidate | null = null;
+  let lastFfmpegProbeErrors: string[] = [];
 
-  function runFfmpegCapture(args: string[], timeoutMs = 25000, maxBytes = 12 * 1024 * 1024): Promise<{ ok: boolean; stdout: Buffer; stderr: string }> {
+  function runFfmpegWithBin(
+    binPath: string,
+    args: string[],
+    timeoutMs = 25000,
+    maxBytes = 12 * 1024 * 1024
+  ): Promise<{ ok: boolean; stdout: Buffer; stderr: string }> {
     return new Promise((resolve) => {
       let finished = false;
       let totalBytes = 0;
@@ -2354,7 +2400,7 @@ async function startServer() {
 
       let child: ChildProcess;
       try {
-        child = spawn(resolvedFfmpeg.bin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+        child = spawn(binPath, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (err) {
         resolve({ ok: false, stdout: Buffer.alloc(0), stderr: err instanceof Error ? err.message : 'spawn failed' });
         return;
@@ -2413,21 +2459,60 @@ async function startServer() {
     });
   }
 
-  let cachedFfmpegAvailable: boolean | null = null;
+  async function resolveWorkingFfmpeg(): Promise<FfmpegCandidate | null> {
+    if (activeFfmpeg) return activeFfmpeg;
+    const candidates = getFfmpegCandidates();
+    const errors: string[] = [];
+    for (const cand of candidates) {
+      // Ensure executable permission bit on macOS/Linux for bundled binaries
+      if (process.platform !== 'win32' && cand.bin.includes(path.sep)) {
+        try {
+          fs.chmodSync(cand.bin, 0o755);
+        } catch {
+          // ignore read-only or permission errors
+        }
+      }
+      // Generous 12s timeout so cold Windows Defender / macOS Gatekeeper scan does not falsely fail
+      const probe = await runFfmpegWithBin(cand.bin, ['-version'], 12000, 64 * 1024);
+      if (probe.ok) {
+        activeFfmpeg = cand;
+        lastFfmpegProbeErrors = [];
+        return cand;
+      }
+      errors.push(`${cand.label}: ${(probe.stderr || 'failed').slice(0, 120)}`);
+    }
+    lastFfmpegProbeErrors = errors;
+    return null;
+  }
+
+  async function runFfmpegCapture(
+    args: string[],
+    timeoutMs = 25000,
+    maxBytes = 12 * 1024 * 1024
+  ): Promise<{ ok: boolean; stdout: Buffer; stderr: string }> {
+    const working = await resolveWorkingFfmpeg();
+    if (!working) {
+      return {
+        ok: false,
+        stdout: Buffer.alloc(0),
+        stderr: lastFfmpegProbeErrors.join(' | ') || 'ffmpeg not available',
+      };
+    }
+    return runFfmpegWithBin(working.bin, args, timeoutMs, maxBytes);
+  }
+
   async function checkFfmpegAvailable(): Promise<boolean> {
-    if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
-    const probe = await runFfmpegCapture(['-version'], 4000, 64 * 1024);
-    cachedFfmpegAvailable = probe.ok;
-    return cachedFfmpegAvailable;
+    const working = await resolveWorkingFfmpeg();
+    return Boolean(working);
   }
 
   app.get('/api/video/align-capabilities', async (req: Request, res: Response) => {
     const isLocal = isLoopbackRequest(req);
-    const ffmpegAvailable = isLocal ? await checkFfmpegAvailable() : false;
+    const working = isLocal ? await resolveWorkingFfmpeg() : null;
     res.json({
       isLocalhost: isLocal,
-      ffmpegAvailable,
-      ffmpegBundled: ffmpegAvailable && resolvedFfmpeg.bundled,
+      ffmpegAvailable: Boolean(working),
+      ffmpegBundled: Boolean(working?.bundled),
       asrConfigured: Boolean(process.env.AI_ASR_BASE_URL || process.env.AI_LLM_BASE_URL),
     });
   });
@@ -3279,11 +3364,12 @@ async function startServer() {
       };
       const parsed = await validatePublicMediaUrl(String(url || ''));
 
-      const hasFfmpeg = await checkFfmpegAvailable();
-      if (!hasFfmpeg) {
+      const workingFfmpeg = await resolveWorkingFfmpeg();
+      if (!workingFfmpeg) {
+        const diag = lastFfmpegProbeErrors.slice(0, 2).join('; ');
         res.status(501).json({
           ok: false,
-          error: '内置 FFmpeg 未就绪，无法直接拉取在线流；可使用下方「网页听音定位」直接比对。',
+          error: `内置 FFmpeg 未就绪（${diag || '未检测到可执行文件'}），无法直接拉取在线流；可使用下方「网页听音定位」直接比对。`,
         });
         return;
       }
@@ -3300,7 +3386,7 @@ async function startServer() {
 
       let streamUrl = parsed.toString();
       let resolvedVia: 'ffmpeg' | 'bundled-ffmpeg' | 'bilibili-builtin' | 'sniffed-ffmpeg' | 'yt-dlp+ffmpeg' =
-        isSniffedStream ? 'sniffed-ffmpeg' : resolvedFfmpeg.bundled ? 'bundled-ffmpeg' : 'ffmpeg';
+        isSniffedStream ? 'sniffed-ffmpeg' : workingFfmpeg.bundled ? 'bundled-ffmpeg' : 'ffmpeg';
       let resolvedTitle: string | undefined;
 
       let reqReferer = sanitizeHeaderValue(headers?.referer, 1024);
@@ -3360,6 +3446,74 @@ async function startServer() {
         }
       }
 
+      // Smart HLS pre-inspector: for master .m3u8 playlists, automatically select pure-audio or LOWEST-bandwidth
+      // variant so we pull minimal bytes (~5x–10x faster than default 1080p!) and fast-detect DRM playlists.
+      if (/\.m3u8(\?|$|#)/i.test(streamUrl) || /m3u8/i.test(streamUrl)) {
+        try {
+          const probeHeaders: Record<string, string> = {};
+          if (reqUserAgent) probeHeaders['User-Agent'] = reqUserAgent;
+          if (reqReferer) probeHeaders['Referer'] = reqReferer;
+          if (reqOrigin) probeHeaders['Origin'] = reqOrigin;
+          if (reqCookie) probeHeaders['Cookie'] = reqCookie;
+          const m3u8Res = await fetch(streamUrl, {
+            headers: probeHeaders,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (m3u8Res.ok) {
+            const text = await m3u8Res.text();
+            if (text.includes('#EXTM3U')) {
+              if (
+                /METHOD=SAMPLE-AES|FAIRPLAY|WIDEVINE|PLAYREADY|skd:\/\//i.test(text)
+              ) {
+                res.status(422).json({
+                  ok: false,
+                  code: 'DRM_OR_WEBPAGE_UNSUPPORTED',
+                  error:
+                    '该 .m3u8 流带有硬件 DRM（SAMPLE-AES / Widevine / FairPlay）加密，无法直接下载解码。请直接使用「DRM 流一键 5 点自动对齐」！',
+                });
+                return;
+              }
+              const lines = text.split(/\r?\n/).map((l) => l.trim());
+              // 1) Prefer dedicated pure-audio HLS playlist if advertised
+              let chosenSubUri = '';
+              for (const line of lines) {
+                if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
+                  const uriMatch = line.match(/URI="([^"]+)"/i);
+                  if (uriMatch?.[1]) {
+                    chosenSubUri = uriMatch[1];
+                    break;
+                  }
+                }
+              }
+              // 2) Otherwise pick the LOWEST BANDWIDTH video+audio variant (270p/360p/480p)
+              if (!chosenSubUri) {
+                let bestBw = Infinity;
+                for (let i = 0; i < lines.length; i++) {
+                  if (lines[i].startsWith('#EXT-X-STREAM-INF:')) {
+                    const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+                    const bw = bwMatch ? Number(bwMatch[1]) : 999_999_999;
+                    const nextUri = lines
+                      .slice(i + 1)
+                      .find((l) => l && !l.startsWith('#'));
+                    if (nextUri && bw < bestBw) {
+                      bestBw = bw;
+                      chosenSubUri = nextUri;
+                    }
+                  }
+                }
+              }
+              if (chosenSubUri) {
+                const resolvedSub = new URL(chosenSubUri, streamUrl).toString();
+                const safeSub = await validatePublicMediaUrl(resolvedSub);
+                streamUrl = safeSub.toString();
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: let FFmpeg open original streamUrl directly
+        }
+      }
+
       // Build sanitized HTTP headers for FFmpeg (crucial for anti-hotlink .m3u8/.m4s/.mp4 CDNs!)
       const ffmpegHeaderLines: string[] = [];
       if (reqReferer) ffmpegHeaderLines.push(`Referer: ${reqReferer}`);
@@ -3384,6 +3538,8 @@ async function startServer() {
         '5400',
         '-i',
         streamUrl,
+        '-map',
+        '0:a:0?',
         '-vn',
         '-sn',
         '-ac',

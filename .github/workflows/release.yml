@@ -138,10 +138,27 @@ jobs:
           npm install --legacy-peer-deps --no-audit --no-fund
           npm install --no-save --legacy-peer-deps --no-audit --no-fund electron@35 electron-builder@26
 
-      - name: Build macOS DMG & ZIP
+      - name: Build macOS (arm64 + x64) with arch-matched bundled FFmpeg
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npm run dist:mac
+        run: |
+          npm run build
+          npm run build:server
+
+          echo "=== Verifying darwin-arm64 ffmpeg-static ==="
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=arm64 node node_modules/ffmpeg-static/install.js
+          chmod +x node_modules/ffmpeg-static/ffmpeg
+          file node_modules/ffmpeg-static/ffmpeg
+          ./node_modules/ffmpeg-static/ffmpeg -version | head -n 2
+          npx electron-builder --mac --arm64 --config electron-builder.yml --publish never
+
+          echo "=== Verifying darwin-x64 ffmpeg-static ==="
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=x64 node node_modules/ffmpeg-static/install.js
+          chmod +x node_modules/ffmpeg-static/ffmpeg
+          file node_modules/ffmpeg-static/ffmpeg
+          npx electron-builder --mac --x64 --config electron-builder.yml --publish never
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -173,6 +190,15 @@ jobs:
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
           npm install --no-save --legacy-peer-deps --no-audit --no-fund electron@35 electron-builder@26
+
+      - name: Verify bundled Windows FFmpeg binary
+        shell: bash
+        run: |
+          if [ ! -f node_modules/ffmpeg-static/ffmpeg.exe ]; then
+            node node_modules/ffmpeg-static/install.js
+          fi
+          ls -lh node_modules/ffmpeg-static/ffmpeg.exe
+          ./node_modules/ffmpeg-static/ffmpeg.exe -version | head -n 2
 
       - name: Build Windows Installer & Portable EXE
         shell: bash
