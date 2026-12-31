@@ -313,6 +313,9 @@ export interface DanmuInspectionPayload {
   rawFormat: DanmuFormatId;
   items: ParsedDanmuItem[];
   iptvMeta?: IptvRawMeta;
+  /** Optional local video file carried from Version Diff / Match into Cleaner & Preview */
+  localVideoFile?: File;
+  localVideoFileName?: string;
 }
 
 export interface FavoriteItem {
@@ -554,6 +557,14 @@ export interface VerifiedMediaContext {
   userModified: boolean;
   aiDrafted?: boolean;
   aiAddedGenreTags?: string[];
+  aiDraftUsage?: {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostYuan: number;
+  };
 }
 
 export interface AiStrategyAnalysis {

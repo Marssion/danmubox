@@ -93,6 +93,7 @@ import {
   type VideoMediaFeatures,
   type WebTabSpotAnchor,
 } from '../lib/videoVersionDiff';
+import { formatYuanCost } from '../lib/aiUsageLedger';
 
 interface VideoDiffViewProps {
   profile: ServerProfile;
@@ -103,6 +104,7 @@ interface VideoDiffViewProps {
     alignConfig: TimelineAlignConfig;
     verdictTitle: string;
   }) => void;
+  onLocalVideoSelected?: (file: File | null) => void;
   onSendToCleaner: (payload: DanmuInspectionPayload, autoStart?: boolean) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -222,6 +224,7 @@ export function VideoDiffView({
   settings,
   handoff,
   onApplyAlignToMatch,
+  onLocalVideoSelected,
   onSendToCleaner,
   onNotify,
 }: VideoDiffViewProps) {
@@ -436,6 +439,10 @@ export function VideoDiffView({
         }
       }
 
+      if (side === 'B') {
+        onLocalVideoSelected?.(file);
+      }
+
       const durRes = await readLocalVideoDurationSec(file);
       if (durRes.durationSec && durRes.durationSec > 0) {
         setter((prev) =>
@@ -443,7 +450,7 @@ export function VideoDiffView({
         );
       }
     },
-    []
+    [onLocalVideoSelected]
   );
 
   const handleSelectSubtitle = useCallback(
@@ -877,12 +884,14 @@ export function VideoDiffView({
         setProgressText('正在调用 AI 生成版本差异运营结论...');
         setProgressPct(95);
         try {
-          diffReport.aiSummary = await summarizeVideoDiffWithAi({
+          const sumRes = await summarizeVideoDiffWithAi({
             report: diffReport,
             nameA: slotA.fileName || slotA.localPath || '视频 A',
             nameB: slotB.fileName || slotB.localPath || '视频 B',
             aiConfig: settings.aiConfig,
           });
+          diffReport.aiSummary = sumRes.text;
+          diffReport.aiSummaryUsage = sumRes.usage;
         } catch (aiErr) {
           diffReport.warnings.push(
             `AI 汇总未完成：${aiErr instanceof Error ? aiErr.message : '请求失败'}`
@@ -1055,7 +1064,7 @@ export function VideoDiffView({
     }
     setVisionCheckingEventId(ev.id);
     try {
-      const analysis = await analyzeDiffEventWithVisionAi({
+      const visionRes = await analyzeDiffEventWithVisionAi({
         event: ev,
         aiConfig: settings.aiConfig,
         visionModelOverride: visionModelOverride.trim() || undefined,
@@ -1065,11 +1074,16 @@ export function VideoDiffView({
         return {
           ...prev,
           diffEvents: prev.diffEvents.map((item) =>
-            item.id === ev.id ? { ...item, visionAnalysis: analysis } : item
+            item.id === ev.id
+              ? { ...item, visionAnalysis: visionRes.text, visionUsage: visionRes.usage }
+              : item
           ),
         };
       });
-      onNotify('AI 看图判别完成', 'success');
+      onNotify(
+        `AI 看图判别完成（${visionRes.usage.totalTokens.toLocaleString()} Tokens · ${formatYuanCost(visionRes.usage.estimatedCostYuan)}）`,
+        'success'
+      );
     } catch (err) {
       setShowAsrConfig(true);
       onNotify(
@@ -1091,14 +1105,19 @@ export function VideoDiffView({
     }
     setGeneratingAiSummary(true);
     try {
-      const summary = await summarizeVideoDiffWithAi({
+      const sumRes = await summarizeVideoDiffWithAi({
         report,
         nameA: slotA.fileName || slotA.localPath || '视频 A',
         nameB: slotB.fileName || slotB.localPath || '视频 B',
         aiConfig: settings.aiConfig,
       });
-      setReport((prev) => (prev ? { ...prev, aiSummary: summary } : prev));
-      onNotify('AI 版本差异总结已生成', 'success');
+      setReport((prev) =>
+        prev ? { ...prev, aiSummary: sumRes.text, aiSummaryUsage: sumRes.usage } : prev
+      );
+      onNotify(
+        `AI 版本差异总结已生成（${sumRes.usage.totalTokens.toLocaleString()} Tokens · ${formatYuanCost(sumRes.usage.estimatedCostYuan)}）`,
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'AI 总结生成失败', 'error');
     } finally {
@@ -1191,6 +1210,8 @@ export function VideoDiffView({
         rawFormat: inferredFormat,
         items: parsed.items,
         iptvMeta: parsed.iptvMeta,
+        localVideoFile: slotB.file || undefined,
+        localVideoFileName: slotB.fileName || undefined,
       };
 
       onSendToCleaner(payload, true);
@@ -1933,6 +1954,8 @@ export function VideoDiffView({
       alignConfig: alignCfg,
       alignSummary: previewAligned.summary,
       items: basePayload.items,
+      localVideoFile: slotB.file || basePayload.localVideoFile,
+      localVideoFileName: slotB.fileName || basePayload.localVideoFileName,
     };
 
     onSendToCleaner(payload, true);
@@ -2963,9 +2986,20 @@ export function VideoDiffView({
 
               {report.aiSummary ? (
                 <div className="rounded-lg bg-white/80 dark:bg-zinc-900/80 border border-current/15 p-3 text-xs text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap leading-relaxed">
-                  <div className="font-semibold text-violet-700 dark:text-violet-300 mb-1 inline-flex items-center gap-1">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    AI 版本差异运营结论
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <div className="font-semibold text-violet-700 dark:text-violet-300 inline-flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      AI 版本差异运营结论
+                    </div>
+                    {report.aiSummaryUsage && (
+                      <span
+                        className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/70"
+                        title={`模型 ${report.aiSummaryUsage.model}｜输入 ${report.aiSummaryUsage.promptTokens.toLocaleString()} / 输出 ${report.aiSummaryUsage.completionTokens.toLocaleString()}`}
+                      >
+                        {report.aiSummaryUsage.totalTokens.toLocaleString()} Tokens ·{' '}
+                        {formatYuanCost(report.aiSummaryUsage.estimatedCostYuan)}
+                      </span>
+                    )}
                   </div>
                   <div>{report.aiSummary}</div>
                 </div>
@@ -3417,11 +3451,22 @@ export function VideoDiffView({
                         {/* Vision AI Inspection Result */}
                         {ev.visionAnalysis && (
                           <div className="mt-3 rounded-lg bg-violet-50/70 dark:bg-violet-500/10 border border-violet-200 dark:border-violet-500/30 p-2.5 text-xs text-violet-950 dark:text-violet-200 leading-relaxed">
-                            <span className="font-semibold inline-flex items-center gap-1 mr-1.5">
-                              <Eye className="w-3.5 h-3.5" />
-                              AI 看图判别：
-                            </span>
-                            {ev.visionAnalysis}
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                              <span className="font-semibold inline-flex items-center gap-1">
+                                <Eye className="w-3.5 h-3.5" />
+                                AI 看图判别
+                              </span>
+                              {ev.visionUsage && (
+                                <span
+                                  className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/80 dark:bg-zinc-900/70 text-violet-700 dark:text-violet-300 border border-violet-200/80 dark:border-violet-700/60"
+                                  title={`模型 ${ev.visionUsage.model}｜输入 ${ev.visionUsage.promptTokens.toLocaleString()} / 输出 ${ev.visionUsage.completionTokens.toLocaleString()}`}
+                                >
+                                  {ev.visionUsage.totalTokens.toLocaleString()} Tokens ·{' '}
+                                  {formatYuanCost(ev.visionUsage.estimatedCostYuan)}
+                                </span>
+                              )}
+                            </div>
+                            <div>{ev.visionAnalysis}</div>
                           </div>
                         )}
 

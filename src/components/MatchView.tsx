@@ -1078,6 +1078,8 @@ export const MatchView: React.FC<MatchViewProps> = ({
     const enriched: DanmuInspectionPayload = {
       ...payload,
       iptvDurationSec: task.iptvDurationSec,
+      localVideoFile: task.file,
+      localVideoFileName: task.fileName,
       alignConfig: hasEffectiveAlignment(task.alignConfig)
         ? {
             ...task.alignConfig,
@@ -1333,7 +1335,11 @@ export const MatchView: React.FC<MatchViewProps> = ({
   const inspectTaskDanmu = async (task: MatchTask) => {
     if (!task.selectedEpisodeId) return;
     if (task.cachedPayload) {
-      onInspect(task.cachedPayload);
+      onInspect({
+        ...task.cachedPayload,
+        localVideoFile: task.file,
+        localVideoFileName: task.fileName,
+      });
       return;
     }
     await handleSendSingleToCleaner(task);

@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Download,
   FileUp,
+  Film,
   Maximize2,
   Minimize2,
   Pause,
@@ -10,6 +11,9 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -35,6 +39,8 @@ import {
 interface InspectorViewProps {
   payload: DanmuInspectionPayload | null;
   settings: AppSettings;
+  defaultLocalVideo?: { file: File; name: string } | null;
+  onLocalVideoSelected?: (file: File | null) => void;
   onLoadLocalPayload: (payload: DanmuInspectionPayload) => void;
   onSendToCleaner?: (payload: DanmuInspectionPayload) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -115,6 +121,8 @@ function pickInitialExportTarget(fmt: AppSettings['defaultFormat']): ExportTarge
 export const InspectorView: React.FC<InspectorViewProps> = ({
   payload,
   settings,
+  defaultLocalVideo,
+  onLocalVideoSelected,
   onLoadLocalPayload,
   onSendToCleaner,
   onNotify,
@@ -139,11 +147,48 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [stageWidth, setStageWidth] = useState(560);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  // Original background video state (auto-filled from Version Diff / Match or picked locally)
+  const [videoFile, setVideoFile] = useState<File | null>(
+    () => payload?.localVideoFile || defaultLocalVideo?.file || null
+  );
+  const [videoObjectUrl, setVideoObjectUrl] = useState<string | null>(null);
+  const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
+  const [videoPlayError, setVideoPlayError] = useState<string | null>(null);
+  const [videoMuted, setVideoMuted] = useState<boolean>(false);
+
   const stageWrapperRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const items = payload?.items || [];
+
+  // Auto-sync background video when payload or shared activeLocalVideo changes
+  useEffect(() => {
+    const incoming = payload?.localVideoFile || defaultLocalVideo?.file || null;
+    if (incoming && incoming !== videoFile) {
+      setVideoFile(incoming);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payload?.localVideoFile, defaultLocalVideo?.file]);
+
+  // Manage object URL lifecycle for local background video
+  useEffect(() => {
+    if (!videoFile) {
+      setVideoObjectUrl(null);
+      setVideoDurationSec(null);
+      setVideoPlayError(null);
+      return;
+    }
+    const url = URL.createObjectURL(videoFile);
+    setVideoObjectUrl(url);
+    setVideoDurationSec(null);
+    setVideoPlayError(null);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [videoFile]);
 
   // Track real pixel width of the 16:9 stage purely for proportional visual scaling (never alters TV collision math)
   useEffect(() => {
@@ -221,18 +266,35 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     : Math.max(14, Math.round(renderFontPx * 1.42));
 
   const maxDuration = useMemo(() => {
-    if (payload?.videoDuration && payload.videoDuration > 0) {
-      return payload.videoDuration;
+    const candidates: number[] = [];
+    if (videoDurationSec && videoDurationSec > 0) candidates.push(videoDurationSec);
+    if (payload?.videoDuration && payload.videoDuration > 0) candidates.push(payload.videoDuration);
+    if (items.length > 0) {
+      const lastTime = items.reduce((max, it) => (it.time > max ? it.time : max), 0);
+      candidates.push(Math.max(10, Math.ceil(lastTime + 10)));
     }
-    if (items.length === 0) return 0;
-    const lastTime = items.reduce((max, it) => (it.time > max ? it.time : max), 0);
-    return Math.max(10, Math.ceil(lastTime + 10));
-  }, [payload, items]);
+    return candidates.length > 0 ? Math.max(...candidates) : 0;
+  }, [payload, items, videoDurationSec]);
 
   const firstItemTime = useMemo(() => {
     if (items.length === 0) return 0;
     return items[0].time;
   }, [items]);
+
+  const seekStageTime = (sec: number) => {
+    const clamped = Math.max(0, Math.min(maxDuration || sec, sec));
+    setCurrentTime(clamped);
+    const v = videoRef.current;
+    if (v && videoObjectUrl && !videoPlayError) {
+      try {
+        if (Math.abs(v.currentTime - clamped) > 0.15) {
+          v.currentTime = clamped;
+        }
+      } catch {
+        // ignore seek errors while metadata loads
+      }
+    }
+  };
 
   // Reset stage & auto-seek slightly past first danmaku so tracks are immediately active
   useEffect(() => {
@@ -248,15 +310,47 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         )
       );
       setCurrentTime(startAt);
+      if (videoRef.current && videoObjectUrl && !videoPlayError) {
+        try {
+          videoRef.current.pause();
+          videoRef.current.currentTime = startAt;
+        } catch {
+          // ignore
+        }
+      }
       setIptvRenderMode(
         Boolean(payload.iptvMeta) || payload.rawFormat === 'iptv-raw-v1'
       );
     } else {
       setCurrentTime(0);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [payload]);
 
-  // Smooth 60fps requestAnimationFrame playback timer
+  // Keep <video> element playbackRate & play/pause synced with stage simulator
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !videoObjectUrl || videoPlayError) return;
+    v.playbackRate = playbackRate;
+    v.muted = videoMuted;
+    if (isPlaying) {
+      if (Math.abs(v.currentTime - currentTime) > 0.4) {
+        try {
+          v.currentTime = currentTime;
+        } catch {
+          // ignore
+        }
+      }
+      void v.play().catch(() => {
+        // Fallback silently to RAF timer if browser blocks unmuted autoplay or codec unsupported
+      });
+    } else if (!v.paused) {
+      v.pause();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, playbackRate, videoMuted, videoObjectUrl, videoPlayError]);
+
+  // Smooth 60fps requestAnimationFrame playback timer (locks onto <video>.currentTime when playing video)
   useEffect(() => {
     if (!isPlaying || maxDuration <= 0) return;
     let rafId = 0;
@@ -264,19 +358,29 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000) * playbackRate;
       lastTs = now;
-      setCurrentTime((prev) => {
-        const next = prev + dt;
-        if (next >= maxDuration) {
+      const v = videoRef.current;
+      if (v && videoObjectUrl && !videoPlayError && !v.paused && v.readyState >= 2) {
+        const vt = v.currentTime;
+        setCurrentTime(vt);
+        if (v.ended || vt >= maxDuration) {
           setIsPlaying(false);
-          return maxDuration;
+          return;
         }
-        return next;
-      });
+      } else {
+        setCurrentTime((prev) => {
+          const next = prev + dt;
+          if (next >= maxDuration) {
+            setIsPlaying(false);
+            return maxDuration;
+          }
+          return next;
+        });
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, maxDuration, playbackRate]);
+  }, [isPlaying, maxDuration, playbackRate, videoObjectUrl, videoPlayError]);
 
   const filteredItems = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -590,19 +694,41 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       return;
     }
     if (currentTime >= maxDuration - 0.2) {
-      setCurrentTime(Math.max(0, firstItemTime));
+      seekStageTime(Math.max(0, firstItemTime));
     } else if (
+      !videoObjectUrl &&
       filteredItems.length > 0 &&
       currentTime + 1 < filteredItems[0].time
     ) {
-      setCurrentTime(Math.max(0, filteredItems[0].time));
+      seekStageTime(Math.max(0, filteredItems[0].time));
     }
     setIsPlaying(true);
   };
 
+  const handleSelectLocalVideo = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setVideoFile(file);
+    onLocalVideoSelected?.(file);
+    onNotify(`已载入预览原片：${file.name}`, 'success');
+  };
+
+  const handleRemoveLocalVideo = () => {
+    setIsPlaying(false);
+    setVideoFile(null);
+    onLocalVideoSelected?.(null);
+  };
+
+  const isVideoFileName = (name: string) =>
+    /\.(mp4|mkv|mov|webm|m4v|ts|m2ts|avi|flv)$/i.test(name);
+
   const handleOpenLocalFile = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const file = files[0];
+    if (isVideoFileName(file.name) || file.type.startsWith('video/')) {
+      handleSelectLocalVideo(files);
+      return;
+    }
     setImportError(null);
     const text = await file.text();
     const parsed = parseDanmuText(text);
@@ -773,6 +899,25 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             }}
             className="hidden"
           />
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept="video/*,.mp4,.mkv,.mov,.webm,.m4v,.ts,.avi"
+            onChange={(e) => {
+              handleSelectLocalVideo(e.target.files);
+              e.target.value = '';
+            }}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => videoInputRef.current?.click()}
+            className="h-8 px-3 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/60 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            title={videoFile ? `当前原片：${videoFile.name}（点击更换）` : '选择本地原片视频，在弹幕下方同步播放核验'}
+          >
+            <Film className="w-3.5 h-3.5" />
+            {videoFile ? '更换原片视频' : '选择原片视频'}
+          </button>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -1009,14 +1154,100 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </span>
               </div>
 
+              {/* Loaded Original Video Status Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                {videoFile ? (
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/80 text-emerald-700 dark:text-emerald-300 max-w-[260px]">
+                      <Film className="w-3 h-3 shrink-0" />
+                      <span className="truncate font-medium" title={videoFile.name}>
+                        原片：{videoFile.name}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setVideoMuted((m) => !m)}
+                      title={videoMuted ? '取消静音' : '静音原片声音'}
+                      className="h-6 px-2 text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {videoMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                      {videoMuted ? '已静音' : '有声'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => videoInputRef.current?.click()}
+                      className="h-6 px-2 text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded cursor-pointer"
+                    >
+                      更换
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRemoveLocalVideo}
+                      title="移除原片（恢复黑屏纯弹幕预览）"
+                      className="h-6 w-6 inline-flex items-center justify-center text-slate-400 hover:text-red-500 rounded cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => videoInputRef.current?.click()}
+                    className="text-[11px] text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    未加载原片视频（点击选择本地视频，或直接把视频拖入下方黑框同步预览）
+                  </button>
+                )}
+                {videoPlayError && (
+                  <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                    {videoPlayError}
+                  </span>
+                )}
+              </div>
+
               <div
                 ref={stageRef}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleOpenLocalFile(e.dataTransfer.files);
+                }}
+                onClick={handleTogglePlay}
                 className={
                   isFullscreen
-                    ? 'relative flex-1 w-full max-w-[calc((100vh-110px)*16/9)] mx-auto aspect-video rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none'
-                    : 'relative aspect-video w-full rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none'
+                    ? 'relative flex-1 w-full max-w-[calc((100vh-110px)*16/9)] mx-auto aspect-video rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none cursor-pointer'
+                    : 'relative aspect-video w-full rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden select-none cursor-pointer'
                 }
               >
+                {/* Synchronized Original Video Background Layer */}
+                {videoObjectUrl && !videoPlayError && (
+                  <video
+                    ref={videoRef}
+                    src={videoObjectUrl}
+                    muted={videoMuted}
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (Number.isFinite(v.duration) && v.duration > 0) {
+                        setVideoDurationSec(v.duration);
+                      }
+                      if (currentTime > 0 && currentTime < (v.duration || Infinity)) {
+                        try {
+                          v.currentTime = currentTime;
+                        } catch {
+                          // ignore
+                        }
+                      }
+                    }}
+                    onError={() => {
+                      setVideoPlayError('浏览器无法解码该视频编码（如 H.265/MKV），已自动回退为纯弹幕时间轴预览');
+                    }}
+                    className="absolute inset-0 w-full h-full object-contain bg-black pointer-events-none"
+                  />
+                )}
+
                 {/* Subtle IPTV 3-track safe-zone guide */}
                 {iptvRenderMode && (
                   <div
@@ -1046,8 +1277,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </div>
                 )}
 
-                {activeStageComments.length === 0 && (
-                  <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-500 px-6 text-center">
+                {activeStageComments.length === 0 && !videoObjectUrl && (
+                  <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-500 px-6 text-center pointer-events-none">
                     当前时间点（{formatSeconds(currentTime)}）无弹幕，拖动进度条或点击右侧任意弹幕跳转
                   </div>
                 )}
@@ -1064,7 +1295,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           fontSize: `${renderFontPx}px`,
                           lineHeight: `${renderLineHeightPx}px`,
                         }}
-                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform pointer-events-none"
                       >
                         {entry.item.text}
                       </span>
@@ -1080,7 +1311,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           fontSize: `${renderFontPx}px`,
                           lineHeight: `${renderLineHeightPx}px`,
                         }}
-                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                        className="absolute left-1/2 -translate-x-1/2 font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform pointer-events-none"
                       >
                         {entry.item.text}
                       </span>
@@ -1097,19 +1328,22 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         fontSize: `${renderFontPx}px`,
                         lineHeight: `${renderLineHeightPx}px`,
                       }}
-                      className="absolute font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform"
+                      className="absolute font-medium whitespace-nowrap drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] will-change-transform pointer-events-none"
                     >
                       {entry.item.text}
                     </span>
                   );
                 })}
 
-                <div className="absolute bottom-2 left-2.5 text-[10px] font-mono text-slate-500">
+                <div className="absolute bottom-2 left-2.5 text-[10px] font-mono text-slate-300/80 bg-black/45 px-1.5 py-0.5 rounded pointer-events-none">
                   {iptvRenderMode
                     ? `IPTV 顶部 3 轨道（按 1080p ${tvFontPx}px 字号等比排轨）`
                     : `全屏 8 轨道（按 1080p ${tvFontPx}px 字号等比排轨）`}
                 </div>
-                <div className="absolute bottom-2 right-2.5 flex items-center gap-1.5">
+                <div
+                  className="absolute bottom-2 right-2.5 flex items-center gap-1.5"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <span className="text-[11px] font-mono tabular-nums text-slate-300 bg-black/55 px-1.5 py-0.5 rounded">
                     {formatSeconds(currentTime)} / {formatSeconds(maxDuration)}
                   </span>
@@ -1143,13 +1377,13 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      预览滚动
+                      {videoFile ? '同步播放' : '预览滚动'}
                     </>
                   )}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCurrentTime(Math.max(0, firstItemTime))}
+                  onClick={() => seekStageTime(Math.max(0, firstItemTime))}
                   title="回到首条弹幕时间点"
                   className="h-8 px-2 text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center shrink-0 cursor-pointer"
                 >
@@ -1161,7 +1395,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   max={maxDuration}
                   step={0.1}
                   value={currentTime}
-                  onChange={(e) => setCurrentTime(Number(e.target.value))}
+                  onChange={(e) => seekStageTime(Number(e.target.value))}
                   className="flex-1 accent-blue-600"
                 />
                 <button
@@ -1216,7 +1450,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     <button
                       key={idx}
                       type="button"
-                      onClick={() => setCurrentTime(bucketSec + 0.5)}
+                      onClick={() => seekStageTime(bucketSec + 0.5)}
                       title={`${formatSeconds(bucketSec)} · ${count} 条弹幕`}
                       style={{ height: `${pct}%` }}
                       className={`flex-1 rounded-t-xs transition-colors cursor-pointer ${
@@ -1289,7 +1523,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {filteredItems.slice(0, 600).map((item, idx) => (
                     <tr
                       key={`${item.id}-${idx}`}
-                      onClick={() => setCurrentTime(item.time + 0.6)}
+                      onClick={() => seekStageTime(item.time + 0.6)}
                       className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
                     >
                       <td className="px-4 py-2 font-mono tabular-nums text-blue-600 dark:text-blue-400">

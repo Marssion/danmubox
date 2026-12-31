@@ -169,6 +169,7 @@ export default function App() {
   }> | null>(null);
   const [incomingBatchCleanNonce, setIncomingBatchCleanNonce] = useState(0);
   const [videoDiffHandoff, setVideoDiffHandoff] = useState<VideoDiffHandoff | null>(null);
+  const [activeLocalVideo, setActiveLocalVideo] = useState<{ file: File; name: string } | null>(null);
   const [incomingMatchAlign, setIncomingMatchAlign] = useState<{
     nonce: number;
     matchTaskId: string;
@@ -521,13 +522,29 @@ export default function App() {
     []
   );
 
+  const handleLocalVideoSelected = useCallback((file: File | null) => {
+    setActiveLocalVideo(file ? { file, name: file.name } : null);
+  }, []);
+
   const handleInspect = useCallback((payload: DanmuInspectionPayload) => {
+    if (payload.localVideoFile) {
+      setActiveLocalVideo({
+        file: payload.localVideoFile,
+        name: payload.localVideoFileName || payload.localVideoFile.name,
+      });
+    }
     setInspectionPayload(payload);
     setActiveTab('inspector');
   }, []);
 
   const handleSendToCleaner = useCallback(
     (payload: DanmuInspectionPayload, autoStart = false) => {
+      if (payload.localVideoFile) {
+        setActiveLocalVideo({
+          file: payload.localVideoFile,
+          name: payload.localVideoFileName || payload.localVideoFile.name,
+        });
+      }
       setViewedCleanerReport(null);
       setCleanerPayload(payload);
       if (autoStart) {
@@ -550,6 +567,12 @@ export default function App() {
 
   const handleOpenVideoDiffFromMatch = useCallback(
     (handoff: Omit<VideoDiffHandoff, 'nonce'>) => {
+      if (handoff.localVideoFile) {
+        setActiveLocalVideo({
+          file: handoff.localVideoFile,
+          name: handoff.localVideoFileName || handoff.localVideoFile.name,
+        });
+      }
       setVideoDiffHandoff({
         ...handoff,
         nonce: Date.now(),
@@ -1360,6 +1383,7 @@ export default function App() {
               settings={settings}
               handoff={videoDiffHandoff}
               onApplyAlignToMatch={handleApplyDiffAlignToMatch}
+              onLocalVideoSelected={handleLocalVideoSelected}
               onSendToCleaner={handleSendToCleaner}
               onNotify={notify}
             />
@@ -1380,6 +1404,8 @@ export default function App() {
             <InspectorView
               payload={inspectionPayload}
               settings={settings}
+              defaultLocalVideo={activeLocalVideo}
+              onLocalVideoSelected={handleLocalVideoSelected}
               onLoadLocalPayload={setInspectionPayload}
               onSendToCleaner={handleSendToCleaner}
               onNotify={notify}

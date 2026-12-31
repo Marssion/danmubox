@@ -490,6 +490,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
               ...prev,
               aiDrafted: true,
               aiAddedGenreTags: drafted.newGenreTags,
+              aiDraftUsage: drafted.usage,
               genreOverride: drafted.recommendedGenre,
               settingNotes: drafted.settingNotes || prev.settingNotes,
               episodeTitle: drafted.episodeTitle || prev.episodeTitle,
@@ -593,6 +594,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           aiAddedGenreTags: Array.from(
             new Set([...(prev.aiAddedGenreTags || []), ...drafted.newGenreTags])
           ),
+          aiDraftUsage: drafted.usage,
           userModified: true,
           genreOverride: drafted.recommendedGenre,
           settingNotes: drafted.settingNotes || prev.settingNotes,
@@ -768,6 +770,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
               ...taskDossier,
               aiDrafted: true,
               aiAddedGenreTags: drafted.newGenreTags,
+              aiDraftUsage: drafted.usage,
               genreOverride: drafted.recommendedGenre,
               settingNotes: drafted.settingNotes || taskDossier.settingNotes,
               episodeTitle: drafted.episodeTitle || taskDossier.episodeTitle,
@@ -1279,6 +1282,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       rawFormat: 'iptv-raw-v1',
       items: parsed.items,
       iptvMeta: parsed.iptvMeta,
+      localVideoFile: sourcePayload?.localVideoFile,
+      localVideoFileName: sourcePayload?.localVideoFileName,
     });
     onNotify('已送入「预览与转换」（IPTV 顶部 3 轨道模式）', 'info');
   };
@@ -2636,6 +2641,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                                       rawFormat: 'iptv-raw-v1',
                                       items: parsed.items,
                                       iptvMeta: parsed.iptvMeta,
+                                      localVideoFile: task.payload.localVideoFile,
+                                      localVideoFileName: task.payload.localVideoFileName,
                                     });
                                   }}
                                   className="h-7 px-2 text-[11px] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"

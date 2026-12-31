@@ -183,7 +183,10 @@ async function startEmbeddedServer() {
 // ============================================================
 
 const AD_OR_NOISE_URL_RE =
-  /(?:doubleclick|googlesyndication|google-analytics|t\.l\.qq\.com|lives\.l\.qq\.com|cupid\.iqiyi\.com|msg\.71\.am|valf\.atm\.youku\.com|log\.mgtv\.com|data\.bilibili\.com|\/ad\/|\/ads\/|advert|beacon|report|telemetry|poster|thumb|\.(?:png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|vtt|srt|ass|json|xml)(?:\?|$))/i;
+  /(?:doubleclick|googlesyndication|google-analytics|t\.l\.qq\.com|lives\.l\.qq\.com|cupid\.iqiyi\.com|msg\.71\.am|valf\.atm\.youku\.com|log\.mgtv\.com|data\.bilibili\.com|\/ad\/|\/ads\/|advert|beacon|report|telemetry|poster|thumb|\.(?:png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|vtt|srt|ass|xml)(?:\?|$))/i;
+
+const SUSPECTED_AD_OR_SHORT_RE =
+  /(?:ugchsy\.gtimg\.com|vmind\.qqvideo\.tc\.qq\.com|\/gzc_\d+_|preview|trailer|ad_|opening_ad|short_video|ugcvlive)/i;
 
 function classifyMediaStream(url, contentType) {
   if (!url || !/^https?:\/\//i.test(url)) return null;
@@ -191,47 +194,60 @@ function classifyMediaStream(url, contentType) {
 
   const lowerUrl = url.toLowerCase();
   const lowerCt = String(contentType || '').toLowerCase();
+  const isSuspectedShort = SUSPECTED_AD_OR_SHORT_RE.test(lowerUrl);
 
-  // Filter out individual tiny HLS .ts/.m4s segments when looking for playable manifests,
-  // EXCEPT Bilibili/DASH complete audio .m4s tracks (which contain /audio/ or -302xx.m4s)
+  // 1. HLS playlists (.m3u8 extension OR m3u8 anywhere in path/query OR mpegurl content-type)
   const isM3u8 =
     /\.m3u8(?:\?|$|#)/i.test(lowerUrl) ||
+    /[/?&=]m3u8(?:[/?&=]|$)/i.test(lowerUrl) ||
     lowerCt.includes('mpegurl') ||
-    lowerCt.includes('vnd.apple.mpegurl');
+    lowerCt.includes('vnd.apple.mpegurl') ||
+    (/hls|playlist|manifest/i.test(lowerUrl) && (lowerCt.includes('text/plain') || lowerCt.includes('mpegurl')));
   if (isM3u8) {
-    return { kind: 'hls', label: 'HLS (.m3u8)', score: 100 };
+    return {
+      kind: 'hls',
+      label: isSuspectedShort ? 'HLS（疑似短片/广告）' : 'HLS (.m3u8 正片流)',
+      score: isSuspectedShort ? 58 : 112,
+    };
   }
 
+  // 2. DASH manifests (.mpd)
   const isDashMpd = /\.mpd(?:\?|$|#)/i.test(lowerUrl) || lowerCt.includes('dash+xml');
   if (isDashMpd) {
-    return { kind: 'dash', label: 'DASH (.mpd)', score: 78 };
+    return { kind: 'dash', label: 'DASH (.mpd)', score: 86 };
   }
 
+  // 3. Pure audio tracks (Bilibili DASH 302xx.m4s, audio/*, m4a/aac/mp3)
   const isAudioStream =
     lowerCt.startsWith('audio/') ||
     /\.(?:m4a|aac|mp3|ogg|opus)(?:\?|$|#)/i.test(lowerUrl) ||
     (/\.m4s(?:\?|$|#)/i.test(lowerUrl) && /(?:302\d\d|audio)/i.test(lowerUrl));
   if (isAudioStream) {
-    return { kind: 'audio', label: '纯音轨流', score: 96 };
+    return { kind: 'audio', label: '纯音轨流（极速）', score: 108 };
   }
 
+  // 4. MP4 / fMP4 streams (deprioritize known Tencent/platform pre-roll ads & tiny trailers)
   const isMp4 =
     /\.mp4(?:\?|$|#)/i.test(lowerUrl) ||
     lowerCt.includes('video/mp4') ||
     lowerCt.includes('video/quicktime');
   if (isMp4) {
-    // Deprioritize tiny range-chunk probes or short previews if identifiable
-    const isShortHint = /(?:preview|trailer|ad_|opening_ad)/i.test(lowerUrl);
-    return { kind: 'mp4', label: 'MP4 直链', score: isShortHint ? 55 : 88 };
+    return {
+      kind: 'mp4',
+      label: isSuspectedShort ? '疑似广告/短片 MP4' : 'MP4 直链',
+      score: isSuspectedShort ? 38 : 88,
+    };
   }
 
+  // 5. FLV streams
   const isFlv = /\.flv(?:\?|$|#)/i.test(lowerUrl) || lowerCt.includes('video/x-flv');
   if (isFlv) {
-    return { kind: 'flv', label: 'FLV 流', score: 80 };
+    return { kind: 'flv', label: isSuspectedShort ? '疑似短片 FLV' : 'FLV 流', score: isSuspectedShort ? 40 : 82 };
   }
 
+  // 6. Generic video/* streams (exclude individual tiny .ts segments)
   if (lowerCt.startsWith('video/') && !lowerCt.includes('mp2t')) {
-    return { kind: 'video', label: '视频流', score: 72 };
+    return { kind: 'video', label: isSuspectedShort ? '疑似短片流' : '视频流', score: isSuspectedShort ? 36 : 74 };
   }
 
   return null;
@@ -365,14 +381,33 @@ function attachSnifferWebRequestListeners(snifferSession) {
               : '';
           const normalizedKey = details.url.split('#')[0];
           const prev = sniffedStreamMap.get(normalizedKey);
-          const sizeBonus = contentLength >= 2 * 1024 * 1024 ? 6 : 0;
+          const isSmallMp4Clip =
+            (match.kind === 'mp4' || match.kind === 'video') &&
+            contentLength > 0 &&
+            contentLength < 12 * 1024 * 1024;
+          const sizeBonus =
+            contentLength >= 30 * 1024 * 1024
+              ? 14
+              : contentLength >= 12 * 1024 * 1024
+                ? 6
+                : isSmallMp4Clip
+                  ? -24
+                  : 0;
+          const sizeMbText =
+            contentLength >= 1024 * 1024
+              ? ` · ${(contentLength / (1024 * 1024)).toFixed(1)}MB`
+              : '';
+          const computedLabel =
+            isSmallMp4Clip && !match.label.includes('疑似')
+              ? `疑似短片/广告 MP4${sizeMbText}`
+              : `${match.label}${sizeMbText}`;
 
           sniffedStreamMap.set(normalizedKey, {
             id: normalizedKey,
             url: details.url,
             kind: match.kind,
-            label: match.label,
-            score: Math.max(prev?.score || 0, match.score + sizeBonus),
+            label: computedLabel,
+            score: Math.max(10, (prev?.score || match.score) + sizeBonus),
             contentType: contentType || prev?.contentType || '',
             referer: reqMeta?.referer || prev?.referer || pageUrl || '',
             origin: reqMeta?.origin || prev?.origin || '',
@@ -419,12 +454,14 @@ async function openOrNavigateWebSniffer(targetUrl, windowTitle) {
       : 'https://v.qq.com/';
 
   if (!snifferWindow || snifferWindow.isDestroyed()) {
+    const appIconPath = resolveAppIconPath();
     snifferWindow = new BrowserWindow({
       width: 1120,
       height: 740,
       minWidth: 760,
       minHeight: 500,
       title: windowTitle || 'DanmuBox 内置网播嗅探窗口（支持登录 VIP）',
+      ...(appIconPath ? { icon: appIconPath } : {}),
       backgroundColor: '#0F172A',
       webPreferences: {
         partition: SNIFFER_PARTITION,
@@ -635,13 +672,27 @@ function registerIpcHandlers() {
   });
 }
 
+function resolveAppIconPath() {
+  const candidates = [
+    path.join(app.getAppPath(), 'build', 'icon.png'),
+    path.join(__dirname, '..', 'build', 'icon.png'),
+    path.join(process.resourcesPath || '', 'app', 'build', 'icon.png'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
 function createWindow() {
+  const appIconPath = resolveAppIconPath();
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 880,
     minWidth: 980,
     minHeight: 640,
     title: 'DanmuBox',
+    ...(appIconPath ? { icon: appIconPath } : {}),
     backgroundColor: '#0B0F17',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
@@ -723,6 +774,14 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  const dockIcon = resolveAppIconPath();
+  if (process.platform === 'darwin' && dockIcon && app.dock && typeof app.dock.setIcon === 'function') {
+    try {
+      app.dock.setIcon(dockIcon);
+    } catch {
+      // ignore
+    }
+  }
   registerIpcHandlers();
   await startEmbeddedServer();
   createWindow();

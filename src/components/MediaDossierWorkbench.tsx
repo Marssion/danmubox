@@ -23,6 +23,7 @@ import {
   normalizeGenreTag,
   PRESET_GENRE_TAGS,
 } from '../lib/danmuCleaner';
+import { formatYuanCost } from '../lib/aiUsageLedger';
 
 interface MediaDossierWorkbenchProps {
   rawTitle: string;
@@ -363,6 +364,15 @@ export const MediaDossierWorkbench: React.FC<MediaDossierWorkbenchProps> = ({
                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">
                       AI 已自动提炼当集档案
                     </span>
+                    {dossier.aiDraftUsage && (
+                      <span
+                        className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/70"
+                        title={`模型 ${dossier.aiDraftUsage.model}｜输入 ${dossier.aiDraftUsage.promptTokens.toLocaleString()} / 输出 ${dossier.aiDraftUsage.completionTokens.toLocaleString()}`}
+                      >
+                        建档消耗 {dossier.aiDraftUsage.totalTokens.toLocaleString()} Tokens ·{' '}
+                        {formatYuanCost(dossier.aiDraftUsage.estimatedCostYuan)}
+                      </span>
+                    )}
                   </>
                 ) : null}
                 {dossier.userModified && (

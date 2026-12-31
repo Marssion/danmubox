@@ -43,6 +43,7 @@ import type {
   TranscriptLine,
   VideoAlignCapabilities,
 } from '../lib/autoAnchorAlign';
+import { formatYuanCost } from '../lib/aiUsageLedger';
 
 interface VideoSyncModalProps {
   open: boolean;
@@ -1047,6 +1048,15 @@ export const VideoSyncModal: React.FC<VideoSyncModalProps> = ({
                       {autoResult.usedAiRefinement && (
                         <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
                           AI 语义精校
+                        </span>
+                      )}
+                      {autoResult.aiUsage && (
+                        <span
+                          className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[10px] text-blue-700 border border-blue-200/80 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/70"
+                          title={`模型 ${autoResult.aiUsage.model}｜输入 ${autoResult.aiUsage.promptTokens.toLocaleString()} / 输出 ${autoResult.aiUsage.completionTokens.toLocaleString()}`}
+                        >
+                          {autoResult.aiUsage.totalTokens.toLocaleString()} Tokens ·{' '}
+                          {formatYuanCost(autoResult.aiUsage.estimatedCostYuan)}
                         </span>
                       )}
                     </div>

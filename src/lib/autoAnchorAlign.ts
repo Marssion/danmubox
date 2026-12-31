@@ -5,6 +5,10 @@ import type {
   TimelineAlignSegment,
 } from '../types/danmu';
 import { formatDeltaSec, formatDurationClock } from './timelineAlign';
+import {
+  estimateAiCallCostYuan,
+  recordAiUsageEntry,
+} from './aiUsageLedger';
 
 export interface TranscriptLine {
   startSec: number;
@@ -32,6 +36,14 @@ export interface AutoAnchorResult {
   explanation: string;
   usedAiRefinement: boolean;
   transcriptLineCount: number;
+  aiUsage?: {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostYuan: number;
+  };
 }
 
 export interface VideoAlignCapabilities {
@@ -184,6 +196,8 @@ export async function transcribeAudioChunkViaProxy(params: {
   prompt?: string;
   offsetSec?: number;
   windowHint?: 'head' | 'mid' | 'tail';
+  durationSec?: number;
+  usageTitle?: string;
 }): Promise<{
   text: string;
   lines: TranscriptLine[];
@@ -241,6 +255,33 @@ export async function transcribeAudioChunkViaProxy(params: {
       windowHint: params.windowHint,
     }));
   }
+
+  // Record ASR call into unified AI cost ledger
+  const effectiveModel = (params.model || 'whisper-1').trim();
+  const baseLower = (params.baseUrl || '').toLowerCase();
+  const modelLower = effectiveModel.toLowerCase();
+  const inferredDur =
+    params.durationSec && params.durationSec > 0
+      ? params.durationSec
+      : lines.length > 0
+        ? Math.max(5, Math.round(lines[lines.length - 1].endSec - baseOffset))
+        : 20;
+  const isFreeAsr =
+    modelLower.includes('sensevoice') ||
+    baseLower.includes('127.0.0.1') ||
+    baseLower.includes('localhost') ||
+    baseLower.includes('groq.com');
+  // Paid Whisper API standard rate: ~$0.006/min ≈ ¥0.0432/min
+  const estimatedCostYuan = isFreeAsr ? 0 : Number(((inferredDur / 60) * 0.0432).toFixed(6));
+  recordAiUsageEntry({
+    module: 'video-asr',
+    title: params.usageTitle || params.fileName || '音频片段转写',
+    model: effectiveModel,
+    requests: 1,
+    estimatedCostYuan,
+    audioDurationSec: inferredDur,
+    note: isFreeAsr ? '免费 / 本地 ASR' : '按音频时长估算 (≈¥0.043/分)',
+  });
 
   return {
     text: data.text || '',
@@ -445,13 +486,16 @@ async function refineAnchorsWithAi(params: {
   }>;
   iptvDurationSec?: number;
   netDurationSec?: number;
-}): Promise<DetectedAnchor[]> {
+}): Promise<{
+  anchors: DetectedAnchor[];
+  usage?: AutoAnchorResult['aiUsage'];
+}> {
   const { title, aiConfig, windows, iptvDurationSec, netDurationSec } = params;
   if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
-    return [];
+    return { anchors: [] };
   }
   if (!aiConfig.baseUrl?.trim() || !aiConfig.model?.trim()) {
-    return [];
+    return { anchors: [] };
   }
 
   const windowBlocks = windows
@@ -468,7 +512,7 @@ async function refineAnchorsWithAi(params: {
       return `【窗口 ${w.window}】\n本地台词(videoTimeSec):\n${sampleLines.join('\n')}\n网播弹幕(danmuTimeSec):\n${sampleDanmu.join('\n')}`;
     });
 
-  if (windowBlocks.length === 0) return [];
+  if (windowBlocks.length === 0) return { anchors: [] };
 
   const systemPrompt =
     '你是专业影视时间轴校对专家。给定同一集视频在片头(head)/中段(mid)/片尾(tail)窗口的【本地视频台词时间戳】与【网播弹幕时间戳】，请为每个能确认对应关系的窗口找出最准确的 1 组“台词↔观众吐槽弹幕”锚点。\n' +
@@ -498,11 +542,42 @@ async function refineAnchorsWithAi(params: {
       }),
       signal: AbortSignal.timeout(45000),
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { content?: string };
+    if (!res.ok) return { anchors: [] };
+    const data = (await res.json()) as {
+      content?: string;
+      usage?: { promptTokens?: number; completionTokens?: number; cachedTokens?: number };
+    };
+    const promptTokens = Number(data?.usage?.promptTokens || 0);
+    const completionTokens = Number(data?.usage?.completionTokens || 0);
+    const cachedTokens = Number(data?.usage?.cachedTokens || 0);
+    const totalTokens = promptTokens + completionTokens;
+    const estimatedCostYuan = estimateAiCallCostYuan(
+      { promptTokens, completionTokens, cachedTokens },
+      aiConfig
+    );
+    const usageSummary: AutoAnchorResult['aiUsage'] = {
+      model: aiConfig.model,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      totalTokens,
+      estimatedCostYuan,
+    };
+    recordAiUsageEntry({
+      module: 'auto-anchor',
+      title: title || '多点锚定语义精校',
+      model: aiConfig.model,
+      requests: 1,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      estimatedCostYuan,
+      note: `${windowBlocks.length} 个时间窗口对齐`,
+    });
+
     const raw = (data.content || '').trim();
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return [];
+    if (!jsonMatch) return { anchors: [], usage: usageSummary };
     const parsed = JSON.parse(jsonMatch[0]) as {
       anchors?: Array<{
         window?: string;
@@ -514,7 +589,7 @@ async function refineAnchorsWithAi(params: {
         confidence?: number;
       }>;
     };
-    if (!Array.isArray(parsed.anchors)) return [];
+    if (!Array.isArray(parsed.anchors)) return { anchors: [], usage: usageSummary };
 
     const out: DetectedAnchor[] = [];
     for (const a of parsed.anchors) {
@@ -541,9 +616,9 @@ async function refineAnchorsWithAi(params: {
         method: 'ai-semantic',
       });
     }
-    return out;
+    return { anchors: out, usage: usageSummary };
   } catch {
-    return [];
+    return { anchors: [] };
   }
 }
 
@@ -760,6 +835,7 @@ export async function runMultiAnchorAutoAlign(params: {
 
   // Pass 2: Optional AI Semantic Anchor Refinement (when LLM is configured)
   let usedAi = false;
+  let aiUsage: AutoAnchorResult['aiUsage'] | undefined;
   const aiMap = new Map<'head' | 'mid' | 'tail', DetectedAnchor>();
   if (
     useAiRefinement &&
@@ -779,16 +855,17 @@ export async function runMultiAnchorAutoAlign(params: {
         return { window: w.window, lines: w.lines, danmuItems: scopedDanmu };
       });
 
-    const aiAnchors = await refineAnchorsWithAi({
+    const aiRes = await refineAnchorsWithAi({
       title,
       aiConfig,
       windows: aiWindows,
       iptvDurationSec,
       netDurationSec,
     });
-    if (aiAnchors.length > 0) {
+    aiUsage = aiRes.usage;
+    if (aiRes.anchors.length > 0) {
       usedAi = true;
-      for (const a of aiAnchors) aiMap.set(a.window, a);
+      for (const a of aiRes.anchors) aiMap.set(a.window, a);
     }
   }
 
@@ -804,11 +881,15 @@ export async function runMultiAnchorAutoAlign(params: {
     }
   }
 
-  return synthesizeAnchorsToAlignConfig({
+  const synthesized = synthesizeAnchorsToAlignConfig({
     anchors: merged,
     iptvDurationSec,
     netDurationSec,
     usedAiRefinement: usedAi,
     transcriptLineCount: transcriptLines.length,
   });
+  return {
+    ...synthesized,
+    aiUsage,
+  };
 }

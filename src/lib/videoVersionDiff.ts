@@ -15,8 +15,21 @@ import {
   extractStreamingAudioSpectralBins,
   type AudioSpectralBin,
 } from './streamingAudioDemuxer';
+import {
+  estimateAiCallCostYuan,
+  recordAiUsageEntry,
+} from './aiUsageLedger';
 
 export type { AudioSpectralBin };
+
+export interface AiStepUsageSummary {
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostYuan: number;
+}
 
 // ============================================================
 // Types & Free ASR Presets
@@ -89,6 +102,7 @@ export interface DiffEvent {
   aTranscript?: string;
   bTranscript?: string;
   visionAnalysis?: string;
+  visionUsage?: AiStepUsageSummary;
 }
 
 export type DiffVerdictType =
@@ -118,6 +132,7 @@ export interface VideoDiffReport {
   };
   warnings: string[];
   aiSummary?: string;
+  aiSummaryUsage?: AiStepUsageSummary;
 }
 
 export interface AsrProviderPreset {
@@ -1837,6 +1852,8 @@ export async function transcribeDiffEventClips(params: {
         model,
         language: 'zh',
         offsetSec: winStart,
+        durationSec: winDur,
+        usageTitle: `${label} 差异点转写：${event.title}`,
       });
       if (tr.lines.length > 0) {
         return tr.lines
@@ -1867,7 +1884,7 @@ export async function analyzeDiffEventWithVisionAi(params: {
   event: DiffEvent;
   aiConfig: AiModelConfig;
   visionModelOverride?: string;
-}): Promise<string> {
+}): Promise<{ text: string; usage: AiStepUsageSummary }> {
   const { event, aiConfig, visionModelOverride } = params;
   if (!event.aThumb && !event.bThumb) {
     throw new Error('该差异点暂无对比抽帧图片，无法调用视觉大模型分析');
@@ -1919,7 +1936,36 @@ export async function analyzeDiffEventWithVisionAi(params: {
         `视觉模型请求失败 (${res.status})，请确认当前模型（${model}）支持图片输入（image_url）`
     );
   }
-  return String(data.content || '').trim();
+  const promptTokens = Number(data?.usage?.promptTokens || 0);
+  const completionTokens = Number(data?.usage?.completionTokens || 0);
+  const cachedTokens = Number(data?.usage?.cachedTokens || 0);
+  const totalTokens = promptTokens + completionTokens;
+  const estimatedCostYuan = estimateAiCallCostYuan(
+    { promptTokens, completionTokens, cachedTokens },
+    aiConfig
+  );
+  recordAiUsageEntry({
+    module: 'video-diff-vision',
+    title: `差异看图：${event.title}`,
+    model,
+    requests: 1,
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    estimatedCostYuan,
+    note: `A ${formatDurationClock(event.aStart)} vs B ${formatDurationClock(event.bStart)}`,
+  });
+  return {
+    text: String(data.content || '').trim(),
+    usage: {
+      model,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      totalTokens,
+      estimatedCostYuan,
+    },
+  };
 }
 
 // ============================================================
@@ -1931,7 +1977,7 @@ export async function summarizeVideoDiffWithAi(params: {
   nameA: string;
   nameB: string;
   aiConfig: AiModelConfig;
-}): Promise<string> {
+}): Promise<{ text: string; usage: AiStepUsageSummary }> {
   const { report, nameA, nameB, aiConfig } = params;
   const promptLines = [
     `请根据以下两版视频的自动化声纹+画面比对结果，用简洁直观的中文写一段 120~220 字的版本核验结论与弹幕校时建议：`,
@@ -1974,7 +2020,36 @@ export async function summarizeVideoDiffWithAi(params: {
   if (!res.ok) {
     throw new Error(data.error || `AI 汇总失败 (${res.status})`);
   }
-  return String(data.content || '').trim();
+  const promptTokens = Number(data?.usage?.promptTokens || 0);
+  const completionTokens = Number(data?.usage?.completionTokens || 0);
+  const cachedTokens = Number(data?.usage?.cachedTokens || 0);
+  const totalTokens = promptTokens + completionTokens;
+  const estimatedCostYuan = estimateAiCallCostYuan(
+    { promptTokens, completionTokens, cachedTokens },
+    aiConfig
+  );
+  recordAiUsageEntry({
+    module: 'video-diff-summary',
+    title: `${nameA} vs ${nameB}`,
+    model: aiConfig.model,
+    requests: 1,
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    estimatedCostYuan,
+    note: `${report.verdictTitle}（${report.diffEvents.length} 处差异）`,
+  });
+  return {
+    text: String(data.content || '').trim(),
+    usage: {
+      model: aiConfig.model,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      totalTokens,
+      estimatedCostYuan,
+    },
+  };
 }
 
 // ============================================================
@@ -2369,8 +2444,14 @@ export async function captureWebTabAudioSnippet(
 }
 
 /**
- * Scan a 6s–20s live captured web-tab audio snippet against the full 4Hz spectral track
- * of local Video B at 0.25s precision (~15–30ms runtime!).
+ * Scan a 5s–20s live captured web-tab audio snippet against the full 4Hz spectral track
+ * of local Video B at 0.25s precision (~25–45ms runtime!).
+ *
+ * Uses TWO scale- & EQ-invariant features rather than global-vs-local z-scores (which previously
+ * broke when a 7s snippet's mean differed from a 45-minute movie's global mean!):
+ *  1) Temporal Spectral Delta (dB[t] = bands[t] - bands[t-1]) — cancels out any speaker/EQ/AAC coloration!
+ *  2) Per-bin Spectral Shape (bands[t] - mean_across_8_bands(t)) — cancels out overall loudness!
+ *  3) Local-window zero-meaned Pearson correlation across all 8 bands during top-candidate refinement!
  */
 export function matchAudioSnippetAgainstTrack(
   snippetBins: AudioSpectralBin[],
@@ -2380,53 +2461,205 @@ export function matchAudioSnippetAgainstTrack(
     return null;
   }
 
-  const trA = buildNormalizedSpectralTrack(snippetBins);
-  const trB = buildNormalizedSpectralTrack(localBins);
-  const winBins = trA.count;
-  const maxStartB = trB.count - winBins;
+  const winBins = snippetBins.length;
+  const nB = localBins.length;
+  const maxStartB = nB - winBins;
   if (maxStartB < 0) return null;
 
-  // Coarse scan every 0.5s (2 bins)
-  let top1Sim = -1;
-  let top1B = -1;
-  let top2Sim = -1;
-  let top2B = -1;
+  // Build 16-D per-bin EQ- & loudness-invariant descriptor:
+  //   [0..7]: temporal spectral delta (bands[i] - bands[i-1])
+  //   [8..15]: instantaneous spectral shape (bands[i] - mean8(bands[i]))
+  const buildLocalDescriptor = (bins: AudioSpectralBin[]) => {
+    const n = bins.length;
+    const feat = new Float32Array(n * 16);
+    const norm = new Float32Array(n);
+    const active = new Uint8Array(n);
+    const rmsSorted = bins.map((b) => b.rms).sort((a, b) => a - b);
+    const p65 = rmsSorted[Math.floor(n * 0.65)] || 0.015;
+    const silThresh = Math.max(0.0015, p65 * 0.12);
 
+    for (let i = 0; i < n; i++) {
+      const cur = bins[i].bands;
+      const prev = i > 0 ? bins[i - 1].bands : cur;
+      active[i] = bins[i].rms >= silThresh ? 1 : 0;
+
+      let mean8 = 0;
+      for (let b = 0; b < 8; b++) mean8 += cur[b] || 0;
+      mean8 /= 8;
+
+      const base = i * 16;
+      let sq = 0;
+      for (let b = 0; b < 8; b++) {
+        // Weight temporal delta slightly higher (1.35x) since it is completely immune to EQ/volume differences
+        const d = ((cur[b] || 0) - (prev[b] || 0)) * 1.35;
+        const s = (cur[b] || 0) - mean8;
+        feat[base + b] = d;
+        feat[base + 8 + b] = s;
+        sq += d * d + s * s;
+      }
+      norm[i] = Math.sqrt(sq) || 1;
+    }
+    return { feat, norm, active };
+  };
+
+  const descA = buildLocalDescriptor(snippetBins);
+  const descB = buildLocalDescriptor(localBins);
+
+  const scoreDescriptorPatch = (idxB: number, stride: number): number => {
+    let sum = 0;
+    let pairs = 0;
+    const fA = descA.feat;
+    const fB = descB.feat;
+    const nA = descA.norm;
+    const nBArr = descB.norm;
+    const actA = descA.active;
+    const actB = descB.active;
+
+    for (let k = 1; k < winBins; k += stride) {
+      const iB = idxB + k;
+      if (!actA[k] && !actB[iB]) continue;
+      if (!actA[k] || !actB[iB]) {
+        sum -= 0.08;
+        pairs += 1;
+        continue;
+      }
+      const oA = k * 16;
+      const oB = iB * 16;
+      let dot = 0;
+      for (let d = 0; d < 16; d++) {
+        dot += fA[oA + d] * fB[oB + d];
+      }
+      sum += dot / (nA[k] * nBArr[iB]);
+      pairs += 1;
+    }
+    if (pairs < Math.max(4, Math.floor(((winBins - 1) / stride) * 0.25))) return -1;
+    return sum / pairs;
+  };
+
+  // Exact local-window zero-meaned Pearson correlation across all 8 bands + RMS envelope
+  // (completely immune to global movie mean/std AND constant EQ tilt!)
+  const scoreLocalWindowPearson = (idxB: number): number => {
+    let totalCorr = 0;
+    let usedBands = 0;
+
+    for (let b = 0; b < 8; b++) {
+      let meanA = 0;
+      let meanB = 0;
+      for (let k = 0; k < winBins; k++) {
+        meanA += snippetBins[k].bands[b] || 0;
+        meanB += localBins[idxB + k].bands[b] || 0;
+      }
+      meanA /= winBins;
+      meanB /= winBins;
+
+      let num = 0;
+      let denA = 0;
+      let denB = 0;
+      for (let k = 0; k < winBins; k++) {
+        const da = (snippetBins[k].bands[b] || 0) - meanA;
+        const db = (localBins[idxB + k].bands[b] || 0) - meanB;
+        num += da * db;
+        denA += da * da;
+        denB += db * db;
+      }
+      if (denA > 1e-6 && denB > 1e-6) {
+        totalCorr += num / Math.sqrt(denA * denB);
+        usedBands += 1;
+      }
+    }
+
+    // Also include log-RMS temporal envelope correlation (very robust even under heavy EQ!)
+    let meanRmsA = 0;
+    let meanRmsB = 0;
+    for (let k = 0; k < winBins; k++) {
+      meanRmsA += Math.log1p(snippetBins[k].rms * 40);
+      meanRmsB += Math.log1p(localBins[idxB + k].rms * 40);
+    }
+    meanRmsA /= winBins;
+    meanRmsB /= winBins;
+    let numR = 0;
+    let denRA = 0;
+    let denRB = 0;
+    for (let k = 0; k < winBins; k++) {
+      const da = Math.log1p(snippetBins[k].rms * 40) - meanRmsA;
+      const db = Math.log1p(localBins[idxB + k].rms * 40) - meanRmsB;
+      numR += da * db;
+      denRA += da * da;
+      denRB += db * db;
+    }
+    const rmsCorr = denRA > 1e-6 && denRB > 1e-6 ? numR / Math.sqrt(denRA * denRB) : 0;
+    const bandCorr = usedBands > 0 ? totalCorr / usedBands : 0;
+    return bandCorr * 0.72 + rmsCorr * 0.28;
+  };
+
+  // Coarse scan every 0.5s (2 bins) keeping top 8 distinct peaks separated by >= 4s
+  const topCandidates: Array<{ idx: number; score: number }> = [];
   for (let iB = 0; iB <= maxStartB; iB += 2) {
-    const sim = spectralPatchSimilarity(trA, 0, trB, iB, winBins, 2);
-    if (sim > top1Sim) {
-      if (top1B >= 0 && Math.abs(iB - top1B) >= 16) {
-        top2Sim = top1Sim;
-        top2B = top1B;
+    const sim = scoreDescriptorPatch(iB, 2);
+    if (sim <= 0.05) continue;
+    const existing = topCandidates.find((c) => Math.abs(c.idx - iB) < 16);
+    if (existing) {
+      if (sim > existing.score) {
+        existing.idx = iB;
+        existing.score = sim;
       }
-      top1Sim = sim;
-      top1B = iB;
-    } else if (sim > top2Sim && Math.abs(iB - top1B) >= 16) {
-      top2Sim = sim;
-      top2B = iB;
+    } else if (topCandidates.length < 10) {
+      topCandidates.push({ idx: iB, score: sim });
+    } else {
+      topCandidates.sort((a, b) => b.score - a.score);
+      if (sim > topCandidates[topCandidates.length - 1].score) {
+        topCandidates[topCandidates.length - 1] = { idx: iB, score: sim };
+      }
     }
   }
 
-  // Exact 0.25s (1-bin) refinement around top candidates
-  let bestSim = -1;
+  if (topCandidates.length === 0) return null;
+
+  // Fine 0.25s refinement around top candidates using combined descriptor + local-window Pearson
+  let bestCombined = -1;
+  let secondBestCombined = -1;
   let bestB = -1;
-  for (const center of [top1B, top2B].filter((b) => b >= 0)) {
-    const lo = Math.max(0, center - 4);
-    const hi = Math.min(maxStartB, center + 4);
+
+  for (const cand of topCandidates) {
+    const lo = Math.max(0, cand.idx - 4);
+    const hi = Math.min(maxStartB, cand.idx + 4);
+    let peakHere = -1;
+    let peakIdx = -1;
     for (let iB = lo; iB <= hi; iB++) {
-      const s = spectralPatchSimilarity(trA, 0, trB, iB, winBins, 1);
-      if (s > bestSim) {
-        bestSim = s;
-        bestB = iB;
+      const descScore = scoreDescriptorPatch(iB, 1);
+      const pearsonScore = scoreLocalWindowPearson(iB);
+      const combined = descScore * 0.45 + pearsonScore * 0.55;
+      if (combined > peakHere) {
+        peakHere = combined;
+        peakIdx = iB;
       }
+    }
+    if (peakHere > bestCombined) {
+      if (bestB >= 0 && Math.abs(peakIdx - bestB) >= 16) {
+        secondBestCombined = bestCombined;
+      }
+      bestCombined = peakHere;
+      bestB = peakIdx;
+    } else if (peakHere > secondBestCombined && Math.abs(peakIdx - bestB) >= 16) {
+      secondBestCombined = peakHere;
     }
   }
 
-  if (bestB < 0 || bestSim < 0.28) return null;
+  // Accept if absolute correlation is strong (>= 0.26) OR clearly stands out above second-best peak
+  const margin = secondBestCombined > -0.5 ? bestCombined - secondBestCombined : 0.2;
+  if (bestB < 0 || (bestCombined < 0.26 && !(bestCombined >= 0.20 && margin >= 0.08))) {
+    return null;
+  }
+
   const matchedTimeSec = Math.round((localBins[bestB]?.t ?? bestB * 0.25) * 10) / 10;
+  // Normalize confidence cleanly into [0.35..0.99]
+  const calibratedConf = Math.min(
+    0.99,
+    Math.max(0.35, bestCombined * 1.15 + Math.max(0, margin) * 0.5)
+  );
   return {
     matchedTimeSec,
-    confidence: Math.round(Math.max(0, Math.min(1, bestSim)) * 1000) / 1000,
+    confidence: Math.round(calibratedConf * 1000) / 1000,
   };
 }
 

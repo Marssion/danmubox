@@ -30,6 +30,10 @@ import {
   isOfflineHtmlRuntime,
   markNoBackendRuntime,
 } from './runtimeMode';
+import {
+  estimateAiCallCostYuan,
+  recordAiUsageEntry,
+} from './aiUsageLedger';
 
 // ============================================================
 // AI Proxy Client Helpers (/api/ai-proxy/* + Offline HTML Direct Fetch)
@@ -528,6 +532,14 @@ export async function draftEpisodeDossierWithAi(params: {
   preciseGenres: string[];
   newGenreTags: string[];
   promptPlaybook?: EpisodePromptPlaybook;
+  usage: {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostYuan: number;
+  };
 }> {
   const {
     title,
@@ -667,6 +679,26 @@ export async function draftEpisodeDossierWithAi(params: {
     : [];
 
   const promptPlaybook = normalizeEpisodePlaybook(parsed.prompt_playbook);
+  const promptTokens = Number(res.usage?.promptTokens || 0);
+  const completionTokens = Number(res.usage?.completionTokens || 0);
+  const cachedTokens = Number(res.usage?.cachedTokens || 0);
+  const totalTokens = promptTokens + completionTokens;
+  const estimatedCostYuan = estimateAiCallCostYuan(
+    { promptTokens, completionTokens, cachedTokens },
+    dossierAiConfig
+  );
+
+  recordAiUsageEntry({
+    module: 'dossier',
+    title: `${title} ${episode}`.trim(),
+    model: dossierAiConfig.model,
+    requests: 1,
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    estimatedCostYuan,
+    note: `提炼关键词 ${keywords.length} 个`,
+  });
 
   return {
     settingNotes: String(parsed.setting_notes || '').trim(),
@@ -677,6 +709,14 @@ export async function draftEpisodeDossierWithAi(params: {
     preciseGenres,
     newGenreTags,
     promptPlaybook,
+    usage: {
+      model: dossierAiConfig.model,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      totalTokens,
+      estimatedCostYuan,
+    },
   };
 }
 
@@ -8214,6 +8254,21 @@ export async function runDanmakuCleaningPipeline(
   );
 
   usage.totalTokens = usage.promptTokens + usage.completionTokens + usage.embeddingTokens;
+
+  if (usage.llmRequests > 0 || usage.embeddingRequests > 0 || usage.totalTokens > 0) {
+    recordAiUsageEntry({
+      module: 'cleaner',
+      title: `${title} ${episode}`.trim(),
+      model: usage.modelName || aiConfig.model,
+      requests: Math.max(1, usage.llmRequests + usage.embeddingRequests),
+      promptTokens: usage.promptTokens,
+      completionTokens: usage.completionTokens,
+      cachedTokens: usage.cachedTokens,
+      embeddingTokens: usage.embeddingTokens,
+      estimatedCostYuan: usage.estimatedCostYuan,
+      note: `成片 ${outputItems.length} 条（LLM ${usage.llmRequests} 次 / 向量 ${usage.embeddingRequests} 次）`,
+    });
+  }
 
   const stepStats: Cleaning14StepStats = {
     s01Normalized: stage0InputCount,
