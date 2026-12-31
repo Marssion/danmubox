@@ -12,6 +12,7 @@ publish: null
 
 files:
   - electron/main.cjs
+  - electron/preload.cjs
   - server.mjs
   - package.json
   - dist/**/*

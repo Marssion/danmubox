@@ -72,6 +72,7 @@ import { TimelineAlignPanel } from './TimelineAlignPanel';
 import {
   applyTimelineAlignment,
   createDefaultAlignConfig,
+  formatDurationClock,
   hasEffectiveAlignment,
 } from '../lib/timelineAlign';
 import {
@@ -339,15 +340,20 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     ) {
       lastIncomingBatchNonceRef.current = incomingBatchNonce;
       const now = Date.now();
-      const added: BatchCleanTask[] = incomingBatchTasks.map((item, idx) => ({
-        id: `bclean-imp-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        fileName: item.fileName,
-        payload: item.payload,
-        selected: true,
-        status: 'pending',
-        percent: 0,
-        statusText: `待清洗（${item.payload.items.length.toLocaleString()} 条原始弹幕）`,
-      }));
+      const added: BatchCleanTask[] = incomingBatchTasks.map((item, idx) => {
+        const hasAlign = hasEffectiveAlignment(item.payload.alignConfig);
+        return {
+          id: `bclean-imp-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          fileName: item.fileName,
+          payload: item.payload,
+          selected: true,
+          status: 'pending',
+          percent: 0,
+          statusText: hasAlign
+            ? `待清洗（${item.payload.items.length.toLocaleString()} 条 · 已附带洗前时间轴校时）`
+            : `待清洗（${item.payload.items.length.toLocaleString()} 条原始弹幕）`,
+        };
+      });
       setBatchTasks((prev) => [...prev, ...added]);
       setBatchMode(true);
       onNotify(
@@ -786,10 +792,30 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           }
         }
 
+        let batchAlignSummary: ReturnType<typeof applyTimelineAlignment>['summary'] | undefined;
+        let pipelineItems = task.payload.items;
+        let pipelineDuration = task.payload.iptvDurationSec || task.payload.videoDuration;
+        if (hasEffectiveAlignment(task.payload.alignConfig)) {
+          const aligned = applyTimelineAlignment(
+            task.payload.items,
+            task.payload.alignConfig!,
+            task.payload.videoDuration
+          );
+          pipelineItems = aligned.items;
+          batchAlignSummary = aligned.summary;
+          const targetDur =
+            task.payload.alignConfig!.iptvDurationSec && task.payload.alignConfig!.iptvDurationSec > 0
+              ? Math.round(task.payload.alignConfig!.iptvDurationSec)
+              : undefined;
+          pipelineDuration = targetDur || aligned.summary.effectiveDurationSec || pipelineDuration;
+        }
+
         patchTask(task.id, {
           status: 'cleaning',
           percent: 12,
-          statusText: '启动 14 道工序智能清洗…',
+          statusText: hasEffectiveAlignment(task.payload.alignConfig)
+            ? `已应用洗前时间轴校时（${task.payload.items.length}→${pipelineItems.length}条），启动 14 道工序智能清洗…`
+            : '启动 14 道工序智能清洗…',
         });
 
         const result = await runDanmakuCleaningPipeline({
@@ -800,8 +826,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
           animeId: task.payload.iptvMeta?.anime_id ?? task.payload.animeId,
           episodeId: task.payload.iptvMeta?.episode_id ?? task.payload.commentId,
           keyword: task.payload.iptvMeta?.keyword ?? task.payload.keyword,
-          videoDuration: task.payload.videoDuration,
-          items: task.payload.items,
+          videoDuration: pipelineDuration,
+          items: pipelineItems,
           aiConfig,
           cleaningConfig: effectiveCleaningConfig,
           iptvConfig: settings.iptvConfig,
@@ -815,6 +841,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
             });
           },
         });
+
+        if (batchAlignSummary && task.payload.alignConfig) {
+          result.alignSummary = batchAlignSummary;
+          result.alignConfig = {
+            ...task.payload.alignConfig,
+            segments: task.payload.alignConfig.segments.map((s) => ({ ...s })),
+          };
+        }
 
         if (result.strategyAnalysis.preciseGenres && result.strategyAnalysis.preciseGenres.length > 0) {
           addCustomGenreTags(result.strategyAnalysis.preciseGenres);
@@ -1042,7 +1076,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     }
   };
 
-  const handleRunCleaning = async (resume: boolean) => {
+  const handleRunCleaning = async (
+    resume: boolean,
+    overrideAlignConfig?: TimelineAlignConfig
+  ) => {
     if (!sourcePayload || sourcePayload.items.length === 0) {
       onNotify('请先在「搜索与下载」点击下载并清洗，或导入本地弹幕文件', 'error');
       return;
@@ -1050,15 +1087,16 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
     const title = sourcePayload.iptvMeta?.title || sourcePayload.title || '未命名作品';
     const episode = sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集';
+    const activeAlignConfig = overrideAlignConfig ?? alignConfig;
 
     let effectiveItems = sourcePayload.items;
-    let effectiveDuration = sourcePayload.videoDuration;
+    let effectiveDuration = sourcePayload.iptvDurationSec || sourcePayload.videoDuration;
     let alignSummary: ReturnType<typeof applyTimelineAlignment>['summary'] | null = null;
 
-    if (hasEffectiveAlignment(alignConfig)) {
+    if (hasEffectiveAlignment(activeAlignConfig)) {
       const aligned = applyTimelineAlignment(
         sourcePayload.items,
-        alignConfig,
+        activeAlignConfig,
         sourceNetDurationSec
       );
       if (aligned.items.length === 0) {
@@ -1069,7 +1107,15 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         return;
       }
       effectiveItems = aligned.items;
-      effectiveDuration = aligned.summary.effectiveDurationSec || sourcePayload.videoDuration;
+      const targetIptvDur =
+        activeAlignConfig.iptvDurationSec && activeAlignConfig.iptvDurationSec > 0
+          ? Math.round(activeAlignConfig.iptvDurationSec)
+          : undefined;
+      effectiveDuration =
+        targetIptvDur ||
+        aligned.summary.effectiveDurationSec ||
+        sourcePayload.iptvDurationSec ||
+        sourcePayload.videoDuration;
       alignSummary = aligned.summary;
     }
 
@@ -1115,6 +1161,13 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         signal: controller.signal,
         onProgress: (u) => setProgress(u),
       });
+      if (alignSummary) {
+        result.alignSummary = alignSummary;
+        result.alignConfig = {
+          ...activeAlignConfig,
+          segments: activeAlignConfig.segments.map((s) => ({ ...s })),
+        };
+      }
       if (result.strategyAnalysis.preciseGenres && result.strategyAnalysis.preciseGenres.length > 0) {
         addCustomGenreTags(result.strategyAnalysis.preciseGenres);
       }
@@ -1142,7 +1195,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     }
   };
 
-  // Optional auto-start only if explicitly triggered (SearchView passes false so user can tune params first)
+  // Optional auto-start only if explicitly triggered (passes incoming alignConfig directly to avoid stale state closure!)
   useEffect(() => {
     if (
       autoStartNonce > 0 &&
@@ -1153,7 +1206,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     ) {
       lastAutoStartRef.current = autoStartNonce;
       setReport(null);
-      void handleRunCleaning(false);
+      const incomingAlign = sourcePayload.alignConfig
+        ? {
+            ...sourcePayload.alignConfig,
+            segments: sourcePayload.alignConfig.segments.map((s) => ({ ...s })),
+          }
+        : createDefaultAlignConfig(sourcePayload.iptvDurationSec);
+      setAlignConfig(incomingAlign);
+      void handleRunCleaning(false, incomingAlign);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStartNonce, sourcePayload]);
@@ -1211,7 +1271,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       sourceLabel: parsed.iptvMeta?.source,
       animeId: parsed.iptvMeta?.anime_id,
       commentId: parsed.iptvMeta?.episode_id,
-      videoDuration: sourcePayload?.videoDuration || report.episodeDurationSec,
+      videoDuration:
+        report.episodeDurationSec ||
+        sourcePayload?.iptvDurationSec ||
+        sourcePayload?.videoDuration,
       rawText: report.outputIptvJson,
       rawFormat: 'iptv-raw-v1',
       items: parsed.items,
@@ -2616,6 +2679,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
                   itemCount={sourcePayload.items.length}
                   durationSec={
+                    (alignConfig.enabled && alignConfig.iptvDurationSec) ||
+                    sourcePayload.iptvDurationSec ||
                     sourcePayload.videoDuration ||
                     (sourcePayload.items.length > 0
                       ? sourcePayload.items[sourcePayload.items.length - 1].time
@@ -2857,6 +2922,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                     rawEpisode={sourcePayload.iptvMeta?.episode || sourcePayload.subtitle || '第1集'}
                     itemCount={sourcePayload.items.length}
                     durationSec={
+                      (alignConfig.enabled && alignConfig.iptvDurationSec) ||
+                      sourcePayload.iptvDurationSec ||
                       sourcePayload.videoDuration ||
                       (sourcePayload.items.length > 0
                         ? sourcePayload.items[sourcePayload.items.length - 1].time
@@ -3039,6 +3106,52 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                             {report.strategyAnalysis.mediaProfile.synopsis}
                           </p>
                         )}
+                      </section>
+                    )}
+
+                    {report.alignSummary && (
+                      <section className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3.5 py-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-semibold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            洗前时间轴校时已生效（本次清洗成片已按目标版本校准时间戳）
+                          </div>
+                          <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
+                            目标片长 {formatDurationClock(report.episodeDurationSec)} · 成片末条{' '}
+                            {formatDurationClock(
+                              report.outputItems.length > 0
+                                ? report.outputItems[report.outputItems.length - 1].time
+                                : 0
+                            )}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                          <span>
+                            弹幕 {report.alignSummary.inputCount.toLocaleString()} →{' '}
+                            {report.alignSummary.outputCount.toLocaleString()} 条
+                          </span>
+                          <span>
+                            片头偏移{' '}
+                            {report.alignSummary.headOffsetSec >= 0
+                              ? `+${report.alignSummary.headOffsetSec}s`
+                              : `${report.alignSummary.headOffsetSec}s`}
+                          </span>
+                          <span>中段规则 {report.alignSummary.segmentCount} 段</span>
+                          {report.alignSummary.droppedCut > 0 && (
+                            <span>删减区剔除 {report.alignSummary.droppedCut} 条</span>
+                          )}
+                          {report.alignSummary.droppedTail > 0 && (
+                            <span>片尾裁切 {report.alignSummary.droppedTail} 条</span>
+                          )}
+                          {report.alignSummary.netDurationSec ? (
+                            <span>
+                              网播原长 {formatDurationClock(report.alignSummary.netDurationSec)} → 目标{' '}
+                              {formatDurationClock(
+                                report.alignSummary.iptvDurationSec || report.episodeDurationSec
+                              )}
+                            </span>
+                          ) : null}
+                        </div>
                       </section>
                     )}
 

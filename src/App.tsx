@@ -1,22 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Bookmark,
+  Check,
   CheckCircle2,
   ClipboardCheck,
   Download,
   Eye,
+  EyeOff,
   FileDiff,
   FileVideo,
   FolderArchive,
+  GitCompareArrows,
+  GripVertical,
   History,
   Link2,
   Loader2,
   Menu,
   Moon,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   X,
@@ -30,7 +38,9 @@ import type {
   DanmuInspectionPayload,
   DownloadTaskItem,
   ServerProfile,
+  TimelineAlignConfig,
 } from './types/danmu';
+import type { VideoDiffHandoff } from './lib/videoVersionDiff';
 import {
   buildCleaningHistoryRecord,
   buildSourceOrderEnvString,
@@ -67,6 +77,7 @@ import { getAiProxyStatus } from './lib/danmuCleaner';
 import { SearchView } from './components/SearchView';
 import { BatchImportView } from './components/BatchImportView';
 import { MatchView } from './components/MatchView';
+import { VideoDiffView } from './components/VideoDiffView';
 import { DirectFetchView } from './components/DirectFetchView';
 import { InspectorView } from './components/InspectorView';
 import { CleanerView } from './components/CleanerView';
@@ -102,6 +113,7 @@ const NAV_ITEMS: Array<{
   { id: 'history', label: '处理记录', icon: History },
   { id: 'batch', label: '批量名单', icon: FolderArchive },
   { id: 'match', label: '智能匹配', icon: FileVideo },
+  { id: 'videodiff', label: '版本差异比对', icon: GitCompareArrows },
   { id: 'direct', label: '链接与分片', icon: Link2 },
   { id: 'favorites', label: '收藏缓存', icon: Bookmark },
   { id: 'local', label: '弹幕审核管理', icon: ClipboardCheck },
@@ -125,6 +137,9 @@ export default function App() {
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>('search');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [editingNav, setEditingNav] = useState(false);
+  const [draggingNavId, setDraggingNavId] = useState<ActiveTab | null>(null);
+  const [dragOverNavId, setDragOverNavId] = useState<ActiveTab | null>(null);
 
   const [inspectionPayload, setInspectionPayload] =
     useState<DanmuInspectionPayload | null>(null);
@@ -153,6 +168,13 @@ export default function App() {
     payload: DanmuInspectionPayload;
   }> | null>(null);
   const [incomingBatchCleanNonce, setIncomingBatchCleanNonce] = useState(0);
+  const [videoDiffHandoff, setVideoDiffHandoff] = useState<VideoDiffHandoff | null>(null);
+  const [incomingMatchAlign, setIncomingMatchAlign] = useState<{
+    nonce: number;
+    matchTaskId: string;
+    alignConfig: TimelineAlignConfig;
+    verdictTitle: string;
+  } | null>(null);
   const [downloadLogs, setDownloadLogs] = useState<DownloadTaskItem[]>(() =>
     loadDownloadHistory()
   );
@@ -526,6 +548,32 @@ export default function App() {
     []
   );
 
+  const handleOpenVideoDiffFromMatch = useCallback(
+    (handoff: Omit<VideoDiffHandoff, 'nonce'>) => {
+      setVideoDiffHandoff({
+        ...handoff,
+        nonce: Date.now(),
+      });
+      setActiveTab('videodiff');
+    },
+    []
+  );
+
+  const handleApplyDiffAlignToMatch = useCallback(
+    (data: {
+      matchTaskId: string;
+      alignConfig: TimelineAlignConfig;
+      verdictTitle: string;
+    }) => {
+      setIncomingMatchAlign({
+        ...data,
+        nonce: Date.now(),
+      });
+      setActiveTab('match');
+    },
+    []
+  );
+
   const handleCleaningReportCompleted = useCallback(
     (report: CleaningRunReport, options?: { fromBatch?: boolean }) => {
       reportCacheRef.current.set(report.runId, report);
@@ -640,6 +688,85 @@ export default function App() {
     notify('已清空全部下载记录', 'info');
   }, [notify]);
 
+  const orderedNavItems = useMemo(() => {
+    const order = settings.navOrder;
+    if (!Array.isArray(order) || order.length === 0) return NAV_ITEMS;
+    const map = new Map(NAV_ITEMS.map((item) => [item.id, item]));
+    const seen = new Set<ActiveTab>();
+    const result: typeof NAV_ITEMS = [];
+    for (const id of order) {
+      const found = map.get(id);
+      if (found && !seen.has(id)) {
+        seen.add(id);
+        result.push(found);
+      }
+    }
+    for (const item of NAV_ITEMS) {
+      if (!seen.has(item.id)) {
+        result.push(item);
+      }
+    }
+    return result;
+  }, [settings.navOrder]);
+
+  const hiddenNavSet = useMemo(
+    () => new Set<ActiveTab>(Array.isArray(settings.hiddenNavIds) ? settings.hiddenNavIds : []),
+    [settings.hiddenNavIds]
+  );
+
+  const visibleNavItems = useMemo(() => {
+    const visible = orderedNavItems.filter((item) => !hiddenNavSet.has(item.id));
+    return visible.length > 0 ? visible : orderedNavItems;
+  }, [orderedNavItems, hiddenNavSet]);
+
+  const hiddenNavCount = orderedNavItems.length - visibleNavItems.length;
+
+  const moveNavItem = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= orderedNavItems.length ||
+        toIndex >= orderedNavItems.length
+      ) {
+        return;
+      }
+      const next = orderedNavItems.map((i) => i.id);
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      updateSettings({ navOrder: next });
+    },
+    [orderedNavItems, updateSettings]
+  );
+
+  const toggleNavVisibility = useCallback(
+    (id: ActiveTab) => {
+      const isHidden = hiddenNavSet.has(id);
+      if (!isHidden && visibleNavItems.length <= 1) {
+        notify('至少需要保留一个可见导航项', 'info');
+        return;
+      }
+      const nextHidden = isHidden
+        ? Array.from(hiddenNavSet).filter((x) => x !== id)
+        : [...Array.from(hiddenNavSet), id];
+      updateSettings({ hiddenNavIds: nextHidden });
+      if (!isHidden && activeTab === id) {
+        const fallback = orderedNavItems.find((item) => !nextHidden.includes(item.id));
+        if (fallback) setActiveTab(fallback.id);
+      }
+    },
+    [hiddenNavSet, visibleNavItems.length, updateSettings, activeTab, orderedNavItems, notify]
+  );
+
+  const handleResetNavCustomization = useCallback(() => {
+    updateSettings({
+      navOrder: NAV_ITEMS.map((i) => i.id),
+      hiddenNavIds: [],
+    });
+    notify('已恢复默认导航顺序与显示状态', 'info');
+  }, [updateSettings, notify]);
+
   const activeNavMeta =
     NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
@@ -654,94 +781,246 @@ export default function App() {
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800">
       {/* Brand Header */}
-      <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+      <div className="h-14 px-4 flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 pl-1">
           DanmuBox
         </span>
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setEditingNav((v) => !v);
+              setDraggingNavId(null);
+              setDragOverNavId(null);
+            }}
+            title={editingNav ? '完成导航自定义' : '自定义导航排序与隐藏'}
+            className={`h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer ${
+              editingNav
+                ? 'bg-blue-600 text-white hover:bg-blue-700'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {editingNav ? (
+              <>
+                <Check className="w-3.5 h-3.5" />
+                完成
+              </>
+            ) : (
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
+      {/* Sidebar Nav Customization Toolbar */}
+      {editingNav && (
+        <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/60 flex items-center justify-between gap-2 text-[11px] shrink-0">
+          <span className="text-slate-600 dark:text-slate-300">
+            拖拽或上下排序 · 点眼睛隐藏
+          </span>
+          <button
+            type="button"
+            onClick={handleResetNavCustomization}
+            title="恢复默认顺序与全部显示"
+            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            重置
+          </button>
+        </div>
+      )}
+
       {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(item.id);
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full flex items-center justify-between gap-3 px-3 py-2 text-sm rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isActive
-                  ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2.5 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </span>
-              {item.id === 'search' && (
-                <span className="text-[11px] font-mono text-slate-400">
-                  {isMac ? '⌘K' : 'Ctrl+K'}
-                </span>
-              )}
-              {item.id === 'cleaner' && cleanerStatusBadge && (
-                <span
-                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
-                    cleanerStatusBadge.running
-                      ? 'text-blue-600 dark:text-blue-400 font-semibold'
-                      : 'text-slate-400'
+      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+        {editingNav
+          ? orderedNavItems.map((item, idx) => {
+              const Icon = item.icon;
+              const isHidden = hiddenNavSet.has(item.id);
+              const isDragging = draggingNavId === item.id;
+              const isDragOver = dragOverNavId === item.id && draggingNavId !== item.id;
+              return (
+                <div
+                  key={item.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggingNavId(item.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', item.id);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverNavId !== item.id) setDragOverNavId(item.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverNavId === item.id) setDragOverNavId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const fromId =
+                      draggingNavId || (e.dataTransfer.getData('text/plain') as ActiveTab);
+                    const fromIdx = orderedNavItems.findIndex((x) => x.id === fromId);
+                    if (fromIdx >= 0 && fromIdx !== idx) {
+                      moveNavItem(fromIdx, idx);
+                    }
+                    setDraggingNavId(null);
+                    setDragOverNavId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingNavId(null);
+                    setDragOverNavId(null);
+                  }}
+                  className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-xs transition-colors select-none ${
+                    isDragOver
+                      ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30'
+                      : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40'
+                  } ${isDragging ? 'opacity-45' : ''} ${
+                    isHidden ? 'opacity-55' : ''
                   }`}
                 >
-                  {cleanerStatusBadge.running && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
-                  )}
-                  {cleanerStatusBadge.label}
-                </span>
-              )}
-              {item.id === 'batch' && batchStatusBadge && (
-                <span
-                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
-                    batchStatusBadge.running
-                      ? 'text-blue-600 dark:text-blue-400 font-semibold'
-                      : 'text-slate-400'
+                  <div className="flex items-center gap-1.5 min-w-0 cursor-grab active:cursor-grabbing">
+                    <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <Icon className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                    <span
+                      className={`truncate ${
+                        isHidden
+                          ? 'line-through text-slate-400 dark:text-slate-500'
+                          : 'text-slate-800 dark:text-slate-200 font-medium'
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => moveNavItem(idx, idx - 1)}
+                      title="上移"
+                      className="p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 disabled:opacity-25 rounded cursor-pointer disabled:cursor-default"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === orderedNavItems.length - 1}
+                      onClick={() => moveNavItem(idx, idx + 1)}
+                      title="下移"
+                      className="p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 disabled:opacity-25 rounded cursor-pointer disabled:cursor-default"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleNavVisibility(item.id)}
+                      title={isHidden ? '显示该栏目' : '隐藏该栏目'}
+                      className={`p-1 rounded cursor-pointer ${
+                        isHidden
+                          ? 'text-slate-400 hover:text-blue-600 dark:hover:text-blue-400'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-amber-600 dark:hover:text-amber-400'
+                      }`}
+                    >
+                      {isHidden ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          : visibleNavItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2 text-sm rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  {batchStatusBadge.running && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
-                  )}
-                  {batchStatusBadge.label}
-                </span>
-              )}
-              {item.id === 'local' && reviewStatusBadge && (
-                <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                  {reviewStatusBadge.label}
-                </span>
-              )}
-              {item.id === 'patch' && patchStatusBadge && (
-                <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                  {patchStatusBadge.label}
-                </span>
-              )}
-              {item.id === 'history' &&
-                cleaningHistory.length + downloadLogs.length > 0 && (
-                  <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                    {cleaningHistory.length + downloadLogs.length}
+                  <span className="inline-flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
                   </span>
-                )}
-            </button>
-          );
-        })}
+                  {item.id === 'search' && (
+                    <span className="text-[11px] font-mono text-slate-400">
+                      {isMac ? '⌘K' : 'Ctrl+K'}
+                    </span>
+                  )}
+                  {item.id === 'cleaner' && cleanerStatusBadge && (
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
+                        cleanerStatusBadge.running
+                          ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {cleanerStatusBadge.running && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
+                      )}
+                      {cleanerStatusBadge.label}
+                    </span>
+                  )}
+                  {item.id === 'batch' && batchStatusBadge && (
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
+                        batchStatusBadge.running
+                          ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {batchStatusBadge.running && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse" />
+                      )}
+                      {batchStatusBadge.label}
+                    </span>
+                  )}
+                  {item.id === 'local' && reviewStatusBadge && (
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                      {reviewStatusBadge.label}
+                    </span>
+                  )}
+                  {item.id === 'patch' && patchStatusBadge && (
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                      {patchStatusBadge.label}
+                    </span>
+                  )}
+                  {item.id === 'history' &&
+                    cleaningHistory.length + downloadLogs.length > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {cleaningHistory.length + downloadLogs.length}
+                      </span>
+                    )}
+                </button>
+              );
+            })}
+
+        {!editingNav && hiddenNavCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setEditingNav(true)}
+            className="w-full mt-2 px-3 py-1.5 text-[11px] text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 flex items-center justify-center gap-1 rounded-md hover:bg-slate-100/80 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+          >
+            <EyeOff className="w-3 h-3" />
+            已隐藏 {hiddenNavCount} 项 · 点击管理
+          </button>
+        )}
       </nav>
 
       {/* Server Switcher & Live Connection Verification Footer */}
@@ -1060,16 +1339,31 @@ export default function App() {
             />
           </div>
 
-          {activeTab === 'match' && (
+          <div className={activeTab === 'match' ? 'h-full w-full' : 'hidden'}>
             <MatchView
               profile={activeProfile}
               settings={settings}
               onInspect={handleInspect}
+              onSendToCleaner={handleSendToCleaner}
+              onSendBatchToCleaner={handleSendBatchToCleaner}
               onAddDownloadLog={addDownloadLog}
               onUpdateDownloadLog={updateDownloadLog}
+              onOpenVideoDiff={handleOpenVideoDiffFromMatch}
+              incomingDiffAlign={incomingMatchAlign}
               onNotify={notify}
             />
-          )}
+          </div>
+
+          <div className={activeTab === 'videodiff' ? 'h-full w-full' : 'hidden'}>
+            <VideoDiffView
+              profile={activeProfile}
+              settings={settings}
+              handoff={videoDiffHandoff}
+              onApplyAlignToMatch={handleApplyDiffAlignToMatch}
+              onSendToCleaner={handleSendToCleaner}
+              onNotify={notify}
+            />
+          </div>
 
           {activeTab === 'direct' && (
             <DirectFetchView

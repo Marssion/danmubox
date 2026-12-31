@@ -2,12 +2,16 @@ import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import net from 'net';
+import dns from 'dns/promises';
 import path from 'path';
 import fs from 'fs';
 import { spawn } from 'child_process';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import type { ChildProcess } from 'child_process';
 import type { Request, Response } from 'express';
+
+const nodeRequire = createRequire(import.meta.url);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -696,7 +700,7 @@ async function startServer() {
   // ============================================================
   function validateAiTargetUrl(
     baseUrlRaw: string,
-    endpointSuffix: '/chat/completions' | '/embeddings' | '/models'
+    endpointSuffix: '/chat/completions' | '/embeddings' | '/models' | '/audio/transcriptions'
   ): URL {
     const cleaned = (baseUrlRaw || '').trim().replace(/\/+$/, '');
     if (!cleaned) {
@@ -722,9 +726,9 @@ async function startServer() {
     ) {
       throw new Error('不允许访问云元数据或非本机内网保留地址（本地模型请使用 127.0.0.1 或 localhost）');
     }
-    // Strip trailing /chat/completions or /embeddings if user accidentally pasted full endpoint
+    // Strip trailing /chat/completions, /embeddings, /models or /audio/transcriptions if accidentally pasted
     const normalizedPath = parsed.pathname
-      .replace(/\/(chat\/completions|embeddings|models)\/?$/i, '')
+      .replace(/\/(chat\/completions|embeddings|models|audio\/transcriptions)\/?$/i, '')
       .replace(/\/+$/, '');
     return new URL(`${parsed.origin}${normalizedPath}${endpointSuffix}`);
   }
@@ -879,7 +883,7 @@ async function startServer() {
           baseUrl?: string;
           apiKey?: string;
           model?: string;
-          messages?: Array<{ role: string; content: string }>;
+          messages?: Array<{ role: string; content: string | Array<Record<string, unknown>> }>;
           temperature?: number;
           maxTokens?: number;
           responseFormat?: { type: string };
@@ -1045,6 +1049,155 @@ async function startServer() {
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '向量模型代理失败';
+      res.status(502).json({ error: message, latencyMs: Date.now() - startedAt });
+    }
+  });
+
+  // ============================================================
+  // OpenAI-compatible Audio Transcription Proxy (/api/ai-proxy/transcribe)
+  // Used by Multi-Anchor Auto-Alignment (Whisper / SenseVoice / Groq / local ASR)
+  // ============================================================
+  app.post('/api/ai-proxy/transcribe', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    try {
+      const {
+        baseUrl,
+        apiKey,
+        model,
+        audioBase64,
+        fileName,
+        mimeType,
+        language,
+        prompt,
+        responseFormat,
+      } = (req.body || {}) as {
+        baseUrl?: string;
+        apiKey?: string;
+        model?: string;
+        audioBase64?: string;
+        fileName?: string;
+        mimeType?: string;
+        language?: string;
+        prompt?: string;
+        responseFormat?: string;
+      };
+
+      const effectiveBase = (
+        baseUrl ||
+        process.env.AI_ASR_BASE_URL ||
+        process.env.AI_LLM_BASE_URL ||
+        ''
+      ).trim();
+      const effectiveModel = (
+        model ||
+        process.env.AI_ASR_MODEL ||
+        'whisper-1'
+      ).trim();
+
+      if (!effectiveBase) {
+        res.status(400).json({ error: '缺少语音识别（ASR）API Base URL，请在设置或对齐面板中配置' });
+        return;
+      }
+      if (!audioBase64 || typeof audioBase64 !== 'string') {
+        res.status(400).json({ error: '缺少音频数据 audioBase64' });
+        return;
+      }
+
+      const rawB64 = audioBase64.includes(',') ? audioBase64.split(',').pop() || '' : audioBase64;
+      const audioBuf = Buffer.from(rawB64, 'base64');
+      if (audioBuf.length === 0 || audioBuf.length > 25 * 1024 * 1024) {
+        res.status(400).json({ error: '音频切片为空或超过 25MB 限制' });
+        return;
+      }
+
+      const target = validateAiTargetUrl(effectiveBase, '/audio/transcriptions');
+      const auth = resolveAiAuthHeader(apiKey, 'llm');
+      const safeMime =
+        typeof mimeType === 'string' && /^(?:audio|video)\/[a-zA-Z0-9.+-]+$/.test(mimeType)
+          ? mimeType
+          : 'audio/wav';
+      const safeFileName =
+        String(fileName || 'clip.wav')
+          .replace(/[^a-zA-Z0-9._-]/g, '_')
+          .slice(0, 64) || 'clip.wav';
+
+      const buildForm = (fmt: string) => {
+        const fd = new FormData();
+        fd.append('file', new Blob([audioBuf], { type: safeMime }), safeFileName);
+        fd.append('model', effectiveModel);
+        if (language && typeof language === 'string') {
+          fd.append('language', language.trim().slice(0, 16));
+        }
+        if (prompt && typeof prompt === 'string') {
+          fd.append('prompt', prompt.trim().slice(0, 300));
+        }
+        if (fmt) {
+          fd.append('response_format', fmt);
+        }
+        return fd;
+      };
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': 'DanmuBox-ASR/1.0',
+      };
+      if (auth) headers.Authorization = auth;
+
+      const desiredFmt = responseFormat || 'verbose_json';
+      let upstream = await fetch(target.toString(), {
+        method: 'POST',
+        headers,
+        body: buildForm(desiredFmt),
+        signal: AbortSignal.timeout(90000),
+      });
+      let text = await upstream.text();
+
+      // Fallback to standard json if provider (e.g. SenseVoice) does not support verbose_json
+      if (!upstream.ok && desiredFmt === 'verbose_json' && (upstream.status === 400 || upstream.status === 422)) {
+        upstream = await fetch(target.toString(), {
+          method: 'POST',
+          headers,
+          body: buildForm('json'),
+          signal: AbortSignal.timeout(90000),
+        });
+        text = await upstream.text();
+      }
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          error: `语音识别接口失败 (HTTP ${upstream.status}): ${text.slice(0, 240)}`,
+          latencyMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      let parsed: {
+        text?: string;
+        segments?: Array<{ start?: number; end?: number; text?: string }>;
+      } = {};
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { text: text.trim() };
+      }
+
+      const segments = Array.isArray(parsed.segments)
+        ? parsed.segments
+            .map((s) => ({
+              start: Number(s.start) || 0,
+              end: Number(s.end) || Number(s.start) || 0,
+              text: String(s.text || '').trim(),
+            }))
+            .filter((s) => s.text.length > 0)
+        : [];
+
+      res.json({
+        text: String(parsed.text || '').trim(),
+        segments,
+        latencyMs: Date.now() - startedAt,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '语音识别代理失败';
       res.status(502).json({ error: message, latencyMs: Date.now() - startedAt });
     }
   });
@@ -1838,6 +1991,1445 @@ async function startServer() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '影视信息检索失败';
       res.status(500).json({ error: message, latencyMs: Date.now() - startedAt });
+    }
+  });
+
+  // ============================================================
+  // Online Season & Alias Lookup (/api/media/resolve-season-alias)
+  // Resolves IPTV subtitle/alias titles like "哈小浪上学记之童趣时光" -> season number & aliases
+  // ============================================================
+  interface SeasonAliasResolution {
+    matched: boolean;
+    queryTitle: string;
+    seasonNumber?: number;
+    aliases: string[];
+    matchedTitle?: string;
+    episodeCount?: number;
+    avgEpisodeDurationSec?: number;
+    summary?: string;
+    sources: string[];
+  }
+  const seasonAliasCache = new Map<string, { expiresAt: number; data: SeasonAliasResolution }>();
+
+  async function lookupBingRssSnippets(query: string): Promise<string[]> {
+    try {
+      const url = `https://cn.bing.com/search?q=${encodeURIComponent(query)}&format=rss`;
+      const r = await fetch(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!r.ok) return [];
+      const xml = await r.text();
+      const snippets: string[] = [];
+      const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = itemRe.exec(xml)) !== null && snippets.length < 8) {
+        const block = m[1];
+        const titleM = block.match(/<title>([\s\S]*?)<\/title>/i);
+        const descM = block.match(/<description>([\s\S]*?)<\/description>/i);
+        const stripXml = (s: string) =>
+          s
+            .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&amp;/g, '&')
+            .replace(/&quot;/g, '"')
+            .replace(/&#\d+;/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const combined = `${titleM ? stripXml(titleM[1]) : ''} ${descM ? stripXml(descM[1]) : ''}`.trim();
+        if (combined) snippets.push(combined);
+      }
+      return snippets;
+    } catch {
+      return [];
+    }
+  }
+
+  function parseChineseSmallInt(raw: string): number | undefined {
+    const s = (raw || '').trim();
+    if (/^\d{1,2}$/.test(s)) {
+      const n = Number(s);
+      return n >= 1 && n <= 30 ? n : undefined;
+    }
+    const map: Record<string, number> = {
+      一: 1,
+      二: 2,
+      两: 2,
+      三: 3,
+      四: 4,
+      五: 5,
+      六: 6,
+      七: 7,
+      八: 8,
+      九: 9,
+      十: 10,
+      十一: 11,
+      十二: 12,
+      十三: 13,
+      十四: 14,
+      十五: 15,
+    };
+    return map[s];
+  }
+
+  app.post('/api/media/resolve-season-alias', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    try {
+      const { title, baseTitle } = (req.body || {}) as {
+        title?: string;
+        baseTitle?: string;
+      };
+      const cleanTitle = String(title || '').trim().slice(0, 120);
+      const cleanBase = String(baseTitle || '').trim().slice(0, 80);
+      if (!cleanTitle) {
+        res.status(400).json({ error: '缺少 title 参数' });
+        return;
+      }
+
+      const cacheKey = `${cleanTitle}|${cleanBase}`;
+      const cached = seasonAliasCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json({ result: cached.data, cached: true, latencyMs: Date.now() - startedAt });
+        return;
+      }
+
+      // Query Baidu Baike, Douban, Wikipedia ZH, and Bing RSS in parallel
+      const [baikeExact, baikeBase, doubanExact, wikiExact, bingSnippets] = await Promise.all([
+        lookupFromBaiduBaike(cleanTitle),
+        cleanBase && cleanBase !== cleanTitle ? lookupFromBaiduBaike(cleanBase) : Promise.resolve(null),
+        lookupFromDouban(cleanTitle),
+        lookupFromWikipediaZh(cleanTitle),
+        lookupBingRssSnippets(`"${cleanTitle}" 第几季 OR 又名 OR 别名`),
+      ]);
+
+      // Extract subtitle part if title contains "之" / ":" / "："
+      const subtitlePart = (() => {
+        const idx = cleanTitle.indexOf('之');
+        if (idx >= 2 && cleanTitle.length - idx >= 3) return cleanTitle.slice(idx + 1).trim();
+        const parts = cleanTitle.split(/[:：\-—]/).map((p) => p.trim()).filter(Boolean);
+        return parts.length > 1 ? parts[parts.length - 1] : '';
+      })();
+      const escapedSubForBase = subtitlePart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const derivedBase =
+        cleanBase ||
+        (subtitlePart
+          ? cleanTitle.replace(new RegExp(`[之:：\\-—]?${escapedSubForBase}$`), '').trim()
+          : cleanTitle);
+
+      const sources: string[] = [];
+      const corpusParts: string[] = [];
+
+      if (baikeExact) {
+        sources.push('百度百科');
+        corpusParts.push(`${baikeExact.title || ''} ${baikeExact.desc || ''} ${baikeExact.abstract || ''}`);
+      }
+      if (doubanExact) {
+        sources.push('豆瓣影视');
+        corpusParts.push(
+          `${doubanExact.matchedTitle || ''} ${doubanExact.originalTitle || ''} ${doubanExact.cardSubtitle || ''} ${doubanExact.synopsis || ''}`
+        );
+      }
+      if (wikiExact) {
+        sources.push('维基百科');
+        corpusParts.push(`${wikiExact.title || ''} ${wikiExact.extract || ''}`);
+      }
+      if (bingSnippets.length > 0) {
+        sources.push('全网检索');
+        corpusParts.push(...bingSnippets);
+      }
+      if (baikeBase && baikeBase.abstract && subtitlePart && baikeBase.abstract.includes(subtitlePart)) {
+        if (!sources.includes('百度百科')) sources.push('百度百科');
+        corpusParts.push(baikeBase.abstract);
+      }
+
+      const fullCorpus = corpusParts.join('\n');
+
+      // Vote for season number using weighted context patterns
+      const seasonVotes = new Map<number, number>();
+      const addVote = (num: number | undefined, weight: number) => {
+        if (!num || num < 1 || num > 30) return;
+        seasonVotes.set(num, (seasonVotes.get(num) || 0) + weight);
+      };
+
+      const checkSeasonInText = (text: string, baseWeight: number) => {
+        if (!text) return;
+        // High-confidence pattern: subtitle/title directly linked to "第X季/部"
+        if (subtitlePart) {
+          const escapedSub = subtitlePart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const nearRe = new RegExp(
+            `(?:${escapedSub}[^\\n。；;]{0,28}第\\s*([一二两三四五六七八九十\\d]{1,2})\\s*[季部篇])|(?:第\\s*([一二两三四五六七八九十\\d]{1,2})\\s*[季部篇][^\\n。；;]{0,24}${escapedSub})`,
+            'g'
+          );
+          let nm: RegExpExecArray | null;
+          while ((nm = nearRe.exec(text)) !== null) {
+            addVote(parseChineseSmallInt(nm[1] || nm[2]), baseWeight * 4);
+          }
+        }
+        // Standard "第X季/第X部" inside matched baike/douban/snippet
+        const genRe = /第\s*([一二两三四五六七八九十\d]{1,2})\s*[季部]/g;
+        let gm: RegExpExecArray | null;
+        while ((gm = genRe.exec(text)) !== null) {
+          addVote(parseChineseSmallInt(gm[1]), baseWeight);
+        }
+        // "baseTitle + digit" e.g. "哈小浪上学记5"
+        if (derivedBase && derivedBase.length >= 2) {
+          const escapedBase = derivedBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const numRe = new RegExp(`${escapedBase}\\s*([2-9]|1\\d)(?!\\d)`, 'g');
+          let bm: RegExpExecArray | null;
+          while ((bm = numRe.exec(text)) !== null) {
+            addVote(parseChineseSmallInt(bm[1]), baseWeight * 2);
+          }
+        }
+      };
+
+      if (baikeExact) {
+        checkSeasonInText(`${baikeExact.title || ''} ${baikeExact.desc || ''} ${baikeExact.abstract || ''}`, 5);
+      }
+      if (doubanExact) {
+        checkSeasonInText(`${doubanExact.matchedTitle || ''} ${doubanExact.originalTitle || ''} ${doubanExact.synopsis || ''}`, 4);
+      }
+      if (wikiExact) {
+        checkSeasonInText(`${wikiExact.title || ''} ${wikiExact.extract || ''}`, 3);
+      }
+      for (const snip of bingSnippets) {
+        // Only trust snippets that actually mention the title or subtitle
+        if (snip.includes(cleanTitle) || (subtitlePart && snip.includes(subtitlePart))) {
+          checkSeasonInText(snip, 2);
+        }
+      }
+
+      let bestSeason: number | undefined;
+      let bestVote = 0;
+      for (const [season, vote] of seasonVotes.entries()) {
+        if (vote > bestVote) {
+          bestVote = vote;
+          bestSeason = season;
+        }
+      }
+
+      // Extract aliases
+      const aliasSet = new Set<string>();
+      const pushAlias = (raw?: string) => {
+        if (!raw) return;
+        const cleaned = raw
+          .replace(/[《》「」【】"'()（）]/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (cleaned.length >= 2 && cleaned.length <= 40 && cleaned !== cleanTitle) {
+          aliasSet.add(cleaned);
+        }
+      };
+
+      if (doubanExact?.matchedTitle) pushAlias(doubanExact.matchedTitle);
+      if (doubanExact?.originalTitle) {
+        for (const p of doubanExact.originalTitle.split(/[\/、,，|]/)) pushAlias(p);
+      }
+      if (baikeExact?.title) pushAlias(baikeExact.title);
+      if (wikiExact?.title) pushAlias(wikiExact.title);
+
+      // Parse explicit "又名 / 别名 / 又称" patterns
+      const aliasRe = /(?:又名|别名|又称|亦称|原名)[：:\s]*([^。；;\n]{2,60})/g;
+      let am: RegExpExecArray | null;
+      while ((am = aliasRe.exec(fullCorpus)) !== null) {
+        for (const part of am[1].split(/[、\/,，|]/)) {
+          pushAlias(part);
+        }
+      }
+
+      // If we resolved a season number and have a base title, synthesize exact platform search aliases!
+      if (bestSeason && derivedBase) {
+        pushAlias(`${derivedBase}第${bestSeason}季`);
+        pushAlias(`${derivedBase}${bestSeason}`);
+      }
+
+      // Extract episode count and per-episode duration if mentioned
+      let episodeCount = doubanExact?.episodesCount;
+      if (!episodeCount) {
+        const epM = fullCorpus.match(/(?:共|全|集数[：:\s]*)\s*(\d{1,3})\s*集/);
+        if (epM) {
+          const n = Number(epM[1]);
+          if (n > 0 && n <= 500) episodeCount = n;
+        }
+      }
+
+      let avgEpisodeDurationSec: number | undefined;
+      const durM = fullCorpus.match(/(?:每集长度|单集片长|片长)[：:\s]*(\d{1,3})\s*分钟/);
+      if (durM) {
+        const mins = Number(durM[1]);
+        if (mins >= 1 && mins <= 180) avgEpisodeDurationSec = mins * 60;
+      }
+
+      const summary =
+        (baikeExact?.abstract || doubanExact?.synopsis || wikiExact?.extract || bingSnippets[0] || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220) || undefined;
+
+      const result: SeasonAliasResolution = {
+        matched: Boolean(bestSeason || aliasSet.size > 0 || summary),
+        queryTitle: cleanTitle,
+        seasonNumber: bestSeason,
+        aliases: Array.from(aliasSet).slice(0, 8),
+        matchedTitle: doubanExact?.matchedTitle || baikeExact?.title || wikiExact?.title,
+        episodeCount,
+        avgEpisodeDurationSec,
+        summary,
+        sources,
+      };
+
+      if (seasonAliasCache.size >= 500) {
+        const oldestKey = seasonAliasCache.keys().next().value;
+        if (oldestKey) seasonAliasCache.delete(oldestKey);
+      }
+      seasonAliasCache.set(cacheKey, {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        data: result,
+      });
+
+      res.json({ result, cached: false, latencyMs: Date.now() - startedAt });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '联网查证别名/季数失败';
+      res.status(500).json({ error: message, latencyMs: Date.now() - startedAt });
+    }
+  });
+
+  // ============================================================
+  // Local FFmpeg Video Capabilities & Sample Extraction (Loopback-only)
+  // Supports Electron/local desktop: extracts embedded subtitle or 3x35s 16kHz audio windows
+  // ============================================================
+  const ALLOWED_LOCAL_VIDEO_EXTS = new Set([
+    '.mp4',
+    '.mkv',
+    '.mov',
+    '.ts',
+    '.m4v',
+    '.avi',
+    '.flv',
+    '.webm',
+    '.mpg',
+    '.mpeg',
+    '.wmv',
+    '.m2ts',
+  ]);
+
+  function isLoopbackRequest(req: Request): boolean {
+    const ip = String(req.ip || req.socket?.remoteAddress || '').trim();
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  }
+
+  function resolveFfmpegBinary(): { bin: string; bundled: boolean } {
+    const envPath = String(process.env.DANMUBOX_FFMPEG_PATH || '').trim();
+    if (envPath && fs.existsSync(envPath)) {
+      return { bin: envPath, bundled: true };
+    }
+    try {
+      const staticPath = nodeRequire('ffmpeg-static') as string | null;
+      if (typeof staticPath === 'string' && staticPath.trim()) {
+        const unpacked = staticPath.replace('app.asar', 'app.asar.unpacked');
+        if (fs.existsSync(unpacked)) {
+          return { bin: unpacked, bundled: true };
+        }
+        if (fs.existsSync(staticPath)) {
+          return { bin: staticPath, bundled: true };
+        }
+      }
+    } catch {
+      // fall back to system PATH ffmpeg
+    }
+    return { bin: 'ffmpeg', bundled: false };
+  }
+
+  const resolvedFfmpeg = resolveFfmpegBinary();
+
+  function runFfmpegCapture(args: string[], timeoutMs = 25000, maxBytes = 12 * 1024 * 1024): Promise<{ ok: boolean; stdout: Buffer; stderr: string }> {
+    return new Promise((resolve) => {
+      let finished = false;
+      let totalBytes = 0;
+      const outChunks: Buffer[] = [];
+      let errText = '';
+
+      let child: ChildProcess;
+      try {
+        child = spawn(resolvedFfmpeg.bin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (err) {
+        resolve({ ok: false, stdout: Buffer.alloc(0), stderr: err instanceof Error ? err.message : 'spawn failed' });
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve({ ok: false, stdout: Buffer.alloc(0), stderr: 'ffmpeg timeout' });
+        }
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (finished) return;
+        totalBytes += chunk.length;
+        if (totalBytes <= maxBytes) {
+          outChunks.push(chunk);
+        } else {
+          finished = true;
+          clearTimeout(timer);
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve({ ok: false, stdout: Buffer.alloc(0), stderr: 'output exceeded limit' });
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (errText.length < 1200) errText += chunk.toString('utf8');
+      });
+
+      child.on('error', (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({ ok: false, stdout: Buffer.alloc(0), stderr: err.message });
+      });
+
+      child.on('close', (code) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({
+          ok: code === 0,
+          stdout: Buffer.concat(outChunks),
+          stderr: errText,
+        });
+      });
+    });
+  }
+
+  let cachedFfmpegAvailable: boolean | null = null;
+  async function checkFfmpegAvailable(): Promise<boolean> {
+    if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
+    const probe = await runFfmpegCapture(['-version'], 4000, 64 * 1024);
+    cachedFfmpegAvailable = probe.ok;
+    return cachedFfmpegAvailable;
+  }
+
+  app.get('/api/video/align-capabilities', async (req: Request, res: Response) => {
+    const isLocal = isLoopbackRequest(req);
+    const ffmpegAvailable = isLocal ? await checkFfmpegAvailable() : false;
+    res.json({
+      isLocalhost: isLocal,
+      ffmpegAvailable,
+      ffmpegBundled: ffmpegAvailable && resolvedFfmpeg.bundled,
+      asrConfigured: Boolean(process.env.AI_ASR_BASE_URL || process.env.AI_LLM_BASE_URL),
+    });
+  });
+
+  app.post('/api/video/extract-local-samples', async (req: Request, res: Response) => {
+    if (!isLoopbackRequest(req)) {
+      res.status(403).json({ error: '仅允许本机回环请求访问本地视频提取能力' });
+      return;
+    }
+
+    try {
+      const { filePath, durationSec, mode } = (req.body || {}) as {
+        filePath?: string;
+        durationSec?: number;
+        mode?: 'subtitle' | 'audio';
+      };
+
+      const rawPath = String(filePath || '').trim();
+      if (!rawPath || rawPath.includes('\0') || rawPath.length > 512) {
+        res.status(400).json({ error: '无效的本地视频路径' });
+        return;
+      }
+
+      const resolved = path.resolve(rawPath);
+      const ext = path.extname(resolved).toLowerCase();
+      if (!ALLOWED_LOCAL_VIDEO_EXTS.has(ext)) {
+        res.status(400).json({ error: `不支持的视频扩展名: ${ext || '(无)'}` });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(resolved);
+      } catch {
+        res.status(404).json({ error: '未找到该本地视频文件' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(400).json({ error: '目标路径不是有效文件' });
+        return;
+      }
+
+      const hasFfmpeg = await checkFfmpegAvailable();
+      if (!hasFfmpeg) {
+        res.status(501).json({ error: '本机未检测到 ffmpeg，请安装 ffmpeg 或改用外挂字幕/浏览器语音提取' });
+        return;
+      }
+
+      if (mode === 'subtitle') {
+        const subRes = await runFfmpegCapture(
+          ['-v', 'error', '-i', resolved, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+          20000,
+          4 * 1024 * 1024
+        );
+        if (!subRes.ok || subRes.stdout.length === 0) {
+          res.json({ ok: false, hasSubtitle: false, error: '该视频文件未包含可提取的软字幕轨' });
+          return;
+        }
+        res.json({
+          ok: true,
+          hasSubtitle: true,
+          srtText: subRes.stdout.toString('utf8'),
+        });
+        return;
+      }
+
+      // Extract 3 lightweight 16kHz mono WAV windows (Head, Mid, Tail) for Whisper ASR
+      const totalDur = Number.isFinite(durationSec) && (durationSec as number) > 30
+        ? Math.round(durationSec as number)
+        : 1200;
+      const clipLen = totalDur < 300 ? 25 : 35;
+      const windows: Array<{ id: 'head' | 'mid' | 'tail'; startSec: number; durationSec: number }> = [
+        {
+          id: 'head',
+          startSec: Math.min(Math.max(15, Math.round(totalDur * 0.08)), Math.max(0, totalDur - clipLen - 5)),
+          durationSec: clipLen,
+        },
+        {
+          id: 'mid',
+          startSec: Math.max(0, Math.round(totalDur * 0.48) - Math.round(clipLen / 2)),
+          durationSec: clipLen,
+        },
+        {
+          id: 'tail',
+          startSec: Math.max(0, Math.round(totalDur * 0.82) - Math.round(clipLen / 2)),
+          durationSec: clipLen,
+        },
+      ];
+
+      const clips: Array<{
+        id: 'head' | 'mid' | 'tail';
+        startSec: number;
+        durationSec: number;
+        audioBase64: string;
+        mimeType: string;
+      }> = [];
+
+      for (const win of windows) {
+        const out = await runFfmpegCapture(
+          [
+            '-v',
+            'error',
+            '-ss',
+            String(win.startSec),
+            '-t',
+            String(win.durationSec),
+            '-i',
+            resolved,
+            '-vn',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-f',
+            'wav',
+            'pipe:1',
+          ],
+          25000,
+          4 * 1024 * 1024
+        );
+        if (out.ok && out.stdout.length > 1000) {
+          clips.push({
+            id: win.id,
+            startSec: win.startSec,
+            durationSec: win.durationSec,
+            audioBase64: out.stdout.toString('base64'),
+            mimeType: 'audio/wav',
+          });
+        }
+      }
+
+      if (clips.length === 0) {
+        res.status(422).json({ error: 'ffmpeg 未能从该视频提取到有效音频轨' });
+        return;
+      }
+
+      res.json({ ok: true, clips });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '本地视频抽样失败';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // ============================================================
+  // Local FFmpeg Dual-Video Diff Extractor (Loopback-only)
+  // Computes 64-bit dHash + 12-dim quadrant RGB color + 2Hz RMS/ZCR audio envelope,
+  // plus on-demand JPEG thumbnails and targeted WAV clips for Whisper ASR.
+  // ============================================================
+  function computeRgb16x9Fingerprint(frameBuf: Buffer, offset: number): {
+    hashHi: number;
+    hashLo: number;
+    color: number[];
+    lumaVar: number;
+    meanLuma: number;
+    darkRatio: number;
+    brightRatio: number;
+  } {
+    const W = 16;
+    const H = 9;
+    const gray = new Float32Array(W * H);
+    let lumaSum = 0;
+    let darkCount = 0;
+    let brightCount = 0;
+    const quadR = [0, 0, 0, 0];
+    const quadG = [0, 0, 0, 0];
+    const quadB = [0, 0, 0, 0];
+    const quadN = [0, 0, 0, 0];
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const p = offset + (y * W + x) * 3;
+        const r = (frameBuf[p] || 0) / 255;
+        const g = (frameBuf[p + 1] || 0) / 255;
+        const b = (frameBuf[p + 2] || 0) / 255;
+        const yLuma = 0.299 * r + 0.587 * g + 0.114 * b;
+        gray[y * W + x] = yLuma;
+        lumaSum += yLuma;
+        if (yLuma < 0.12) darkCount += 1;
+        if (yLuma > 0.62) brightCount += 1;
+
+        const qIdx = (y < 4 ? 0 : 2) + (x < 8 ? 0 : 1);
+        quadR[qIdx] += r;
+        quadG[qIdx] += g;
+        quadB[qIdx] += b;
+        quadN[qIdx] += 1;
+      }
+    }
+
+    const totalPx = W * H;
+    const lumaMean = lumaSum / totalPx;
+    let lumaVarSum = 0;
+    for (let i = 0; i < totalPx; i++) {
+      const d = gray[i] - lumaMean;
+      lumaVarSum += d * d;
+    }
+    const lumaVar = Math.round((lumaVarSum / totalPx) * 100000) / 100000;
+
+    let hashHi = 0;
+    let hashLo = 0;
+    const sampleX = [0, 2, 4, 6, 8, 10, 12, 14, 15];
+    for (let r = 0; r < 8; r++) {
+      const sy = r;
+      for (let c = 0; c < 8; c++) {
+        const left = gray[sy * W + sampleX[c]];
+        const right = gray[sy * W + sampleX[c + 1]];
+        if (left > right) {
+          const bitIdx = r * 8 + c;
+          if (bitIdx < 32) {
+            hashHi = (hashHi | (1 << bitIdx)) >>> 0;
+          } else {
+            hashLo = (hashLo | (1 << (bitIdx - 32))) >>> 0;
+          }
+        }
+      }
+    }
+
+    const color: number[] = [];
+    for (let q = 0; q < 4; q++) {
+      const n = quadN[q] || 1;
+      color.push(
+        Math.round((quadR[q] / n) * 1000) / 1000,
+        Math.round((quadG[q] / n) * 1000) / 1000,
+        Math.round((quadB[q] / n) * 1000) / 1000
+      );
+    }
+
+    return {
+      hashHi,
+      hashLo,
+      color,
+      lumaVar,
+      meanLuma: Math.round(lumaMean * 1000) / 1000,
+      darkRatio: Math.round((darkCount / totalPx) * 1000) / 1000,
+      brightRatio: Math.round((brightCount / totalPx) * 1000) / 1000,
+    };
+  }
+
+  function computeServerSpectralBinsFromS16le(
+    pcmBuf: Buffer,
+    sampleRate = 8000
+  ): Array<{ t: number; rms: number; flux: number; bands: number[] }> {
+    const N = 512;
+    const hann = new Float32Array(N);
+    for (let i = 0; i < N; i++) hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (N - 1)));
+
+    const totalSamples = Math.floor(pcmBuf.length / 2);
+    const samplesPerBin = Math.round(sampleRate * 0.25); // 4Hz => 2000 samples at 8kHz
+    const binCount = Math.floor(totalSamples / samplesPerBin);
+    if (binCount === 0) return [];
+
+    // 8 log-frequency band edges up to Nyquist (4000Hz at 8kHz SR)
+    const edges = [60, 140, 260, 480, 820, 1350, 2100, 3000, 3950];
+    const hzPerBin = sampleRate / N;
+    const bStart = edges.slice(0, 8).map((hz) => Math.max(1, Math.floor(hz / hzPerBin)));
+    const bEnd = edges
+      .slice(1)
+      .map((hz, idx) => Math.min(N / 2 - 1, Math.max(bStart[idx] + 1, Math.ceil(hz / hzPerBin))));
+
+    const real = new Float32Array(N);
+    const imag = new Float32Array(N);
+    const fft512 = () => {
+      for (let i = 1, j = 0; i < N; i++) {
+        let bit = N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+          const tr = real[i];
+          real[i] = real[j];
+          real[j] = tr;
+          const ti = imag[i];
+          imag[i] = imag[j];
+          imag[j] = ti;
+        }
+      }
+      for (let len = 2; len <= N; len <<= 1) {
+        const ang = (-2 * Math.PI) / len;
+        const wlenR = Math.cos(ang);
+        const wlenI = Math.sin(ang);
+        for (let i = 0; i < N; i += len) {
+          let wR = 1;
+          let wI = 0;
+          const half = len >> 1;
+          for (let j = 0; j < half; j++) {
+            const uR = real[i + j];
+            const uI = imag[i + j];
+            const vR = real[i + j + half] * wR - imag[i + j + half] * wI;
+            const vI = real[i + j + half] * wI + imag[i + j + half] * wR;
+            real[i + j] = uR + vR;
+            imag[i + j] = uI + vI;
+            real[i + j + half] = uR - vR;
+            imag[i + j + half] = uI - vI;
+            const nWR = wR * wlenR - wI * wlenI;
+            wI = wR * wlenI + wI * wlenR;
+            wR = nWR;
+          }
+        }
+      }
+    };
+
+    const out: Array<{ t: number; rms: number; flux: number; bands: number[] }> = [];
+    let prevBands: number[] | null = null;
+
+    for (let b = 0; b < binCount; b++) {
+      const sStart = b * samplesPerBin;
+      let sqSum = 0;
+      for (let s = 0; s < samplesPerBin; s += 2) {
+        const val = pcmBuf.readInt16LE((sStart + s) * 2) / 32768;
+        sqSum += val * val;
+      }
+      const rms = Math.sqrt(sqSum / Math.max(1, samplesPerBin / 2));
+
+      const bandSum = new Float64Array(8);
+      const starts = [sStart, sStart + Math.floor(samplesPerBin * 0.45)];
+      for (const ws of starts) {
+        for (let k = 0; k < N; k++) {
+          const idx = ws + k;
+          real[k] = idx < totalSamples ? (pcmBuf.readInt16LE(idx * 2) / 32768) * hann[k] : 0;
+          imag[k] = 0;
+        }
+        fft512();
+        for (let band = 0; band < 8; band++) {
+          let mSum = 0;
+          for (let f = bStart[band]; f < bEnd[band]; f++) {
+            mSum += Math.sqrt(real[f] * real[f] + imag[f] * imag[f]);
+          }
+          bandSum[band] += mSum / Math.max(1, bEnd[band] - bStart[band]);
+        }
+      }
+
+      const bands: number[] = [];
+      for (let band = 0; band < 8; band++) {
+        bands.push(Math.round(Math.log1p((bandSum[band] / starts.length) * 4) * 1000) / 1000);
+      }
+
+      let flux = 0;
+      if (prevBands) {
+        for (let band = 0; band < 8; band++) {
+          const d = bands[band] - prevBands[band];
+          if (d > 0) flux += d;
+        }
+      }
+      prevBands = bands;
+
+      out.push({
+        t: Math.round(b * 0.25 * 100) / 100,
+        rms: Math.round(rms * 10000) / 10000,
+        flux: Math.round(flux * 1000) / 1000,
+        bands,
+      });
+    }
+    return out;
+  }
+
+  function parseFfmpegDurationSec(stderr: string): number | undefined {
+    const m = stderr.match(/Duration:\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+    if (!m) return undefined;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    const sec = Number(m[3]);
+    const frac = m[4] ? Number(`0.${m[4]}`) : 0;
+    const total = h * 3600 + min * 60 + sec + frac;
+    return Number.isFinite(total) && total > 0 ? Math.round(total * 10) / 10 : undefined;
+  }
+
+  app.post('/api/video/diff-extract-local', async (req: Request, res: Response) => {
+    if (!isLoopbackRequest(req)) {
+      res.status(403).json({ error: '仅允许本机回环请求访问本地视频比对提取能力' });
+      return;
+    }
+
+    try {
+      const { filePath, action, stepSec, startSec, durationSec, timeSec } = (req.body || {}) as {
+        filePath?: string;
+        action?: 'fingerprints' | 'clip_audio' | 'frame_jpeg';
+        stepSec?: number;
+        startSec?: number;
+        durationSec?: number;
+        timeSec?: number;
+      };
+
+      const rawPath = String(filePath || '').trim();
+      if (!rawPath || rawPath.includes('\0') || rawPath.length > 512) {
+        res.status(400).json({ error: '无效的本地视频路径' });
+        return;
+      }
+
+      const resolved = path.resolve(rawPath);
+      const ext = path.extname(resolved).toLowerCase();
+      if (!ALLOWED_LOCAL_VIDEO_EXTS.has(ext)) {
+        res.status(400).json({ error: `不支持的视频扩展名: ${ext || '(无)'}` });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(resolved);
+      } catch {
+        res.status(404).json({ error: '未找到该本地视频文件' });
+        return;
+      }
+      if (!stat.isFile()) {
+        res.status(400).json({ error: '目标路径不是有效文件' });
+        return;
+      }
+
+      const hasFfmpeg = await checkFfmpegAvailable();
+      if (!hasFfmpeg) {
+        res.status(501).json({ error: '本机未检测到 ffmpeg，请使用浏览器端比对或先安装 ffmpeg' });
+        return;
+      }
+
+      if (action === 'frame_jpeg') {
+        const ts = Math.max(0, Number.isFinite(timeSec) ? Number(timeSec) : 0);
+        const out = await runFfmpegCapture(
+          [
+            '-v',
+            'error',
+            '-ss',
+            String(Math.round(ts * 100) / 100),
+            '-i',
+            resolved,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=320:-2',
+            '-q:v',
+            '6',
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            'pipe:1',
+          ],
+          15000,
+          1 * 1024 * 1024
+        );
+        if (!out.ok || out.stdout.length === 0) {
+          res.status(422).json({ error: '未能截取该时间点的画面帧' });
+          return;
+        }
+        res.json({
+          ok: true,
+          dataUrl: `data:image/jpeg;base64,${out.stdout.toString('base64')}`,
+        });
+        return;
+      }
+
+      if (action === 'clip_audio') {
+        const st = Math.max(0, Number.isFinite(startSec) ? Number(startSec) : 0);
+        const dur = Math.min(45, Math.max(5, Number.isFinite(durationSec) ? Number(durationSec) : 25));
+        const out = await runFfmpegCapture(
+          [
+            '-v',
+            'error',
+            '-ss',
+            String(Math.round(st * 100) / 100),
+            '-t',
+            String(Math.round(dur * 100) / 100),
+            '-i',
+            resolved,
+            '-vn',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-f',
+            'wav',
+            'pipe:1',
+          ],
+          25000,
+          4 * 1024 * 1024
+        );
+        if (!out.ok || out.stdout.length < 1000) {
+          res.status(422).json({ error: '未能从该区间提取有效音频轨' });
+          return;
+        }
+        res.json({
+          ok: true,
+          startSec: st,
+          durationSec: dur,
+          audioBase64: out.stdout.toString('base64'),
+          mimeType: 'audio/wav',
+        });
+        return;
+      }
+
+      // Default action: 'fingerprints' (center-cropped 16x9 visual dHash+color + 4Hz 8-band spectral audio)
+      const safeStep = Math.min(10, Math.max(1, Number.isFinite(stepSec) ? Number(stepSec) : 3));
+      const fpsExpr = `fps=1/${safeStep},crop=iw*0.80:ih*0.80:iw*0.10:ih*0.10,scale=16:9:flags=fast_bilinear`;
+
+      const [videoRes, audioRes] = await Promise.all([
+        runFfmpegCapture(
+          [
+            '-v',
+            'info',
+            '-i',
+            resolved,
+            '-an',
+            '-sn',
+            '-vf',
+            fpsExpr,
+            '-f',
+            'rawvideo',
+            '-pix_fmt',
+            'rgb24',
+            'pipe:1',
+          ],
+          90000,
+          16 * 1024 * 1024
+        ),
+        runFfmpegCapture(
+          [
+            '-v',
+            'error',
+            '-i',
+            resolved,
+            '-vn',
+            '-sn',
+            '-ac',
+            '1',
+            '-ar',
+            '8000',
+            '-f',
+            's16le',
+            'pipe:1',
+          ],
+          90000,
+          96 * 1024 * 1024
+        ),
+      ]);
+
+      const probedDur = parseFfmpegDurationSec(videoRes.stderr);
+      const frameBytes = 16 * 9 * 3; // 432 bytes per frame
+      const frames: Array<{
+        t: number;
+        hashHi: number;
+        hashLo: number;
+        color: number[];
+        lumaVar: number;
+        meanLuma: number;
+        darkRatio: number;
+        brightRatio: number;
+      }> = [];
+
+      if (videoRes.ok && videoRes.stdout.length >= frameBytes) {
+        const count = Math.floor(videoRes.stdout.length / frameBytes);
+        for (let i = 0; i < count; i++) {
+          const fp = computeRgb16x9Fingerprint(videoRes.stdout, i * frameBytes);
+          frames.push({
+            t: Math.round(i * safeStep * 10) / 10,
+            ...fp,
+          });
+        }
+      }
+
+      const spectralBins =
+        audioRes.ok && audioRes.stdout.length >= 4000
+          ? computeServerSpectralBinsFromS16le(audioRes.stdout, 8000)
+          : [];
+
+      if (frames.length === 0 && spectralBins.length === 0) {
+        res.status(422).json({ error: 'ffmpeg 未能从该本地视频提取有效画面或音频指纹' });
+        return;
+      }
+
+      const inferredDur =
+        probedDur ??
+        (Number.isFinite(durationSec) && (durationSec as number) > 0
+          ? Number(durationSec)
+          : Math.max(
+              frames.length > 0 ? frames[frames.length - 1].t + safeStep : 0,
+              spectralBins.length > 0 ? spectralBins[spectralBins.length - 1].t + 0.25 : 0
+            ));
+
+      res.json({
+        ok: true,
+        durationSec: Math.round(inferredDur * 10) / 10,
+        stepSec: safeStep,
+        frames,
+        spectralBins,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '本地视频指纹提取失败';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // ============================================================
+  // Online Stream URL Audio Fingerprint Extractor (/api/video/diff-extract-url)
+  // SSRF-hardened: allows public http/https URLs only (blocks private/loopback/metadata IPs).
+  // Supports direct .m3u8/.mp4/.flv/.ts streams via ffmpeg, and optional yt-dlp resolution.
+  // ============================================================
+  function isPrivateOrReservedIp(ip: string): boolean {
+    const clean = ip.replace(/^::ffff:/i, '');
+    if (net.isIPv4(clean)) {
+      const parts = clean.split('.').map(Number);
+      if (parts.length !== 4) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+      if (a >= 224) return true;
+      return false;
+    }
+    if (net.isIPv6(ip)) {
+      const lower = ip.toLowerCase();
+      if (
+        lower === '::1' ||
+        lower === '::' ||
+        lower.startsWith('fc') ||
+        lower.startsWith('fd') ||
+        lower.startsWith('fe80') ||
+        lower.startsWith('ff')
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function validatePublicMediaUrl(rawUrl: string): Promise<URL> {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) {
+      throw new Error('无效的视频网址');
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error('网址格式不正确，请以 http:// 或 https:// 开头');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('仅支持 http:// 或 https:// 协议网址');
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('不允许包含认证凭据的网址');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || BLOCKED_HOSTS.has(host)) {
+      throw new Error('禁止访问内网或本机元数据地址');
+    }
+    if (net.isIP(host)) {
+      if (isPrivateOrReservedIp(host)) {
+        throw new Error('禁止访问私有或回环 IP 地址');
+      }
+    } else {
+      const records = await dns.lookup(host, { all: true }).catch(() => []);
+      if (records.length === 0) {
+        throw new Error(`无法解析域名：${host}`);
+      }
+      for (const r of records) {
+        if (isPrivateOrReservedIp(r.address)) {
+          throw new Error('目标域名解析至受限内网地址，已拦截');
+        }
+      }
+    }
+    return parsed;
+  }
+
+  function runBinaryCapture(
+    bin: string,
+    args: string[],
+    timeoutMs = 15000,
+    maxBytes = 256 * 1024
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      let finished = false;
+      let totalBytes = 0;
+      const chunks: Buffer[] = [];
+      let errText = '';
+      let child: ChildProcess;
+      try {
+        child = spawn(bin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (err) {
+        resolve({ ok: false, stdout: '', stderr: err instanceof Error ? err.message : 'spawn failed' });
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve({ ok: false, stdout: '', stderr: 'timeout' });
+        }
+      }, timeoutMs);
+      child.stdout?.on('data', (c: Buffer) => {
+        if (finished) return;
+        totalBytes += c.length;
+        if (totalBytes <= maxBytes) chunks.push(c);
+      });
+      child.stderr?.on('data', (c: Buffer) => {
+        if (errText.length < 800) errText += c.toString('utf8');
+      });
+      child.on('error', (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({ ok: false, stdout: '', stderr: err.message });
+      });
+      child.on('close', (code) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({
+          ok: code === 0,
+          stdout: Buffer.concat(chunks).toString('utf8').trim(),
+          stderr: errText.trim(),
+        });
+      });
+    });
+  }
+
+  function sanitizeHeaderValue(val?: string, maxLen = 4096): string {
+    return String(val || '')
+      .replace(/[\r\n\0]+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
+  }
+
+  /**
+   * Built-in zero-dependency Bilibili public/cookie DASH audio-only stream resolver.
+   * Extracts the smallest audio-only .m4s stream (~2-5MB for 45min) without Python/yt-dlp!
+   */
+  async function resolveBilibiliAudioStream(
+    parsedUrl: URL,
+    cookieHeader?: string
+  ): Promise<{ streamUrl: string; referer: string; userAgent: string; title?: string } | null> {
+    const host = parsedUrl.hostname.toLowerCase();
+    if (!/(?:^|\.)bilibili\.com$/i.test(host)) return null;
+
+    const ua =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+    const referer = 'https://www.bilibili.com/';
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': ua,
+      Referer: referer,
+    };
+    if (cookieHeader) reqHeaders.Cookie = cookieHeader;
+
+    const pathname = parsedUrl.pathname;
+    const bvMatch = pathname.match(/\/video\/(BV[0-9A-Za-z]+)/i);
+    const avMatch = pathname.match(/\/video\/av(\d+)/i);
+    const epMatch = pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+    const pParam = Number(parsedUrl.searchParams.get('p') || '1');
+    const pageIndex = Number.isFinite(pParam) && pParam >= 1 ? Math.floor(pParam) - 1 : 0;
+
+    let bvid = bvMatch?.[1] || '';
+    let aid = avMatch?.[1] || '';
+    let cid = '';
+    let epId = epMatch?.[1] || '';
+    let title = '';
+
+    if (bvid || aid) {
+      const viewQuery = bvid ? `bvid=${encodeURIComponent(bvid)}` : `aid=${encodeURIComponent(aid)}`;
+      const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?${viewQuery}`, {
+        headers: reqHeaders,
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!viewRes.ok) return null;
+      const viewData = (await viewRes.json()) as {
+        code?: number;
+        data?: { bvid?: string; aid?: number; cid?: number; title?: string; pages?: Array<{ cid?: number }> };
+      };
+      if (viewData.code !== 0 || !viewData.data) return null;
+      bvid = viewData.data.bvid || bvid;
+      aid = viewData.data.aid ? String(viewData.data.aid) : aid;
+      title = viewData.data.title || '';
+      const pageCid = viewData.data.pages?.[pageIndex]?.cid || viewData.data.cid;
+      if (!pageCid) return null;
+      cid = String(pageCid);
+
+      const playRes = await fetch(
+        `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&qn=32&fnval=16&fourk=0`,
+        {
+          headers: reqHeaders,
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (!playRes.ok) return null;
+      const playData = (await playRes.json()) as {
+        code?: number;
+        data?: {
+          dash?: { audio?: Array<{ baseUrl?: string; base_url?: string; bandwidth?: number }> };
+          durl?: Array<{ url?: string }>;
+        };
+      };
+      if (playData.code !== 0 || !playData.data) return null;
+      const audios = (playData.data.dash?.audio || [])
+        .map((a) => ({
+          url: a.baseUrl || a.base_url || '',
+          bw: Number(a.bandwidth || 0),
+        }))
+        .filter((a) => /^https?:\/\//i.test(a.url))
+        .sort((a, b) => a.bw - b.bw);
+      const chosen = audios[0]?.url || playData.data.durl?.[0]?.url || '';
+      if (!chosen) return null;
+      return { streamUrl: chosen, referer, userAgent: ua, title };
+    }
+
+    if (epId) {
+      const pgcRes = await fetch(
+        `https://api.bilibili.com/pgc/player/web/playurl?ep_id=${encodeURIComponent(epId)}&qn=32&fnval=16`,
+        {
+          headers: reqHeaders,
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (!pgcRes.ok) return null;
+      const pgcData = (await pgcRes.json()) as {
+        code?: number;
+        result?: {
+          dash?: { audio?: Array<{ baseUrl?: string; base_url?: string; bandwidth?: number }> };
+          durl?: Array<{ url?: string }>;
+        };
+      };
+      if (pgcData.code !== 0 || !pgcData.result) return null;
+      const audios = (pgcData.result.dash?.audio || [])
+        .map((a) => ({
+          url: a.baseUrl || a.base_url || '',
+          bw: Number(a.bandwidth || 0),
+        }))
+        .filter((a) => /^https?:\/\//i.test(a.url))
+        .sort((a, b) => a.bw - b.bw);
+      const chosen = audios[0]?.url || pgcData.result.durl?.[0]?.url || '';
+      if (!chosen) return null;
+      return { streamUrl: chosen, referer, userAgent: ua };
+    }
+
+    return null;
+  }
+
+  app.post('/api/video/diff-extract-url', async (req: Request, res: Response) => {
+    try {
+      const { url, headers, isSniffedStream } = (req.body || {}) as {
+        url?: string;
+        isSniffedStream?: boolean;
+        headers?: {
+          referer?: string;
+          userAgent?: string;
+          origin?: string;
+          cookie?: string;
+        };
+      };
+      const parsed = await validatePublicMediaUrl(String(url || ''));
+
+      const hasFfmpeg = await checkFfmpegAvailable();
+      if (!hasFfmpeg) {
+        res.status(501).json({
+          ok: false,
+          error: '内置 FFmpeg 未就绪，无法直接拉取在线流；可使用下方「网页听音定位」直接比对。',
+        });
+        return;
+      }
+
+      const lowerUrl = parsed.toString().toLowerCase();
+      const lowerHost = parsed.hostname.toLowerCase();
+      const isDirectMediaExt = /\.(m3u8|mp4|m4v|m4s|flv|mov|ts|webm|mp3|m4a|aac|mpd)(\?|$|#)/i.test(
+        lowerUrl
+      );
+      const isKnownDrmPlatform =
+        /(?:^|\.)(?:v\.qq\.com|iqiyi\.com|youku\.com|mgtv\.com|tv\.sohu\.com|le\.com|miguvideo\.com)$/i.test(
+          lowerHost
+        );
+
+      let streamUrl = parsed.toString();
+      let resolvedVia: 'ffmpeg' | 'bundled-ffmpeg' | 'bilibili-builtin' | 'sniffed-ffmpeg' | 'yt-dlp+ffmpeg' =
+        isSniffedStream ? 'sniffed-ffmpeg' : resolvedFfmpeg.bundled ? 'bundled-ffmpeg' : 'ffmpeg';
+      let resolvedTitle: string | undefined;
+
+      let reqReferer = sanitizeHeaderValue(headers?.referer, 1024);
+      let reqOrigin = sanitizeHeaderValue(headers?.origin, 512);
+      let reqCookie = sanitizeHeaderValue(headers?.cookie, 8192);
+      let reqUserAgent =
+        sanitizeHeaderValue(headers?.userAgent, 512) ||
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+      if (!isDirectMediaExt && !isSniffedStream) {
+        // 1) Built-in zero-dependency Bilibili DASH audio-only resolver
+        const biliResolved = await resolveBilibiliAudioStream(parsed, reqCookie).catch(() => null);
+        if (biliResolved?.streamUrl) {
+          const safeStream = await validatePublicMediaUrl(biliResolved.streamUrl);
+          streamUrl = safeStream.toString();
+          reqReferer = biliResolved.referer;
+          reqUserAgent = biliResolved.userAgent;
+          resolvedTitle = biliResolved.title;
+          resolvedVia = 'bilibili-builtin';
+        } else {
+          // 2) Optional yt-dlp bonus only if user happens to have it installed (never required)
+          const ytdlpCheck = await runBinaryCapture('yt-dlp', ['--version'], 2500);
+          if (ytdlpCheck.ok) {
+            const resolved = await runBinaryCapture(
+              'yt-dlp',
+              ['--no-playlist', '-f', 'bestaudio/best', '-g', '--', parsed.toString()],
+              18000
+            );
+            const candidateLine = resolved.stdout
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => /^https?:\/\//i.test(l));
+            if (resolved.ok && candidateLine) {
+              const safeStream = await validatePublicMediaUrl(candidateLine);
+              streamUrl = safeStream.toString();
+              resolvedVia = 'yt-dlp+ffmpeg';
+            } else {
+              res.status(422).json({
+                ok: false,
+                code: 'DRM_OR_WEBPAGE_UNSUPPORTED',
+                error: isKnownDrmPlatform
+                  ? '该播放页需要登录态或平台动态鉴权。请使用「内置网播嗅探窗口」打开该页播放（自动拦截真实音轨与 Cookie），加密流可直接一键「自动多点听音对齐」！'
+                  : '未能从该网页直接解析出音频流地址。请使用「内置网播嗅探窗口」自动捕获流，或改贴 .m3u8/.mp4 直链。',
+              });
+              return;
+            }
+          } else {
+            res.status(422).json({
+              ok: false,
+              code: 'DRM_OR_WEBPAGE_UNSUPPORTED',
+              error: isKnownDrmPlatform
+                ? '腾讯/爱奇艺/优酷/芒果播放页带有动态鉴权或版权加密。请直接点上方「打开内置网播嗅探窗口」播该集（自动嗅探音轨直链与 Cookie），若为 DRM 加密流可一键「自动多点听音对齐」！'
+                : '该链接是网页地址而非媒体直链（.m3u8/.mp4/.m4s）。请使用「内置网播嗅探窗口」捕获播放流，或使用「网页听音定位」实时比对！',
+            });
+            return;
+          }
+        }
+      }
+
+      // Build sanitized HTTP headers for FFmpeg (crucial for anti-hotlink .m3u8/.m4s/.mp4 CDNs!)
+      const ffmpegHeaderLines: string[] = [];
+      if (reqReferer) ffmpegHeaderLines.push(`Referer: ${reqReferer}`);
+      if (reqOrigin) ffmpegHeaderLines.push(`Origin: ${reqOrigin}`);
+      if (reqCookie) ffmpegHeaderLines.push(`Cookie: ${reqCookie}`);
+
+      const ffmpegArgs: string[] = ['-v', 'info'];
+      if (reqUserAgent) {
+        ffmpegArgs.push('-user_agent', reqUserAgent);
+      }
+      if (ffmpegHeaderLines.length > 0) {
+        ffmpegArgs.push('-headers', `${ffmpegHeaderLines.join('\r\n')}\r\n`);
+      }
+      ffmpegArgs.push(
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '3',
+        '-t',
+        '5400',
+        '-i',
+        streamUrl,
+        '-vn',
+        '-sn',
+        '-ac',
+        '1',
+        '-ar',
+        '8000',
+        '-f',
+        's16le',
+        'pipe:1'
+      );
+
+      // Stream ONLY mono 8kHz audio via bundled ffmpeg directly into 4Hz 8-band spectral bins (max 90 min cap)
+      const audioRes = await runFfmpegCapture(ffmpegArgs, 110000, 96 * 1024 * 1024);
+
+      const spectralBins =
+        audioRes.ok && audioRes.stdout.length >= 4000
+          ? computeServerSpectralBinsFromS16le(audioRes.stdout, 8000)
+          : [];
+
+      if (spectralBins.length < 24) {
+        const isEncryptedHint =
+          /drm|decrypt|invalid data|forbidden|403|401|key/i.test(audioRes.stderr || '');
+        res.status(422).json({
+          ok: false,
+          code: isEncryptedHint ? 'DRM_OR_WEBPAGE_UNSUPPORTED' : 'STREAM_EXTRACT_FAILED',
+          error: isEncryptedHint
+            ? '该音频流受平台私有加密/DRM 或防盗链保护，无法直接解码。请直接点击「自动多点听音对齐」在内置窗口里自动跳转采音比对！'
+            : '未能从该直链提取到有效音频流（可能链接已过期、缺少 Referer/Cookie 或受防盗链限制）。可尝试重新嗅探最新流或直接「自动多点听音对齐」。',
+        });
+        return;
+      }
+
+      const probedDur = parseFfmpegDurationSec(audioRes.stderr);
+      const inferredDur =
+        probedDur ?? Math.round((spectralBins[spectralBins.length - 1].t + 0.25) * 10) / 10;
+
+      res.json({
+        ok: true,
+        durationSec: Math.round(inferredDur * 10) / 10,
+        spectralBins,
+        resolvedVia,
+        title: resolvedTitle,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '在线视频流提取失败';
+      res.status(400).json({ ok: false, error: message });
     }
   });
 

@@ -31,6 +31,7 @@ interface TimelineAlignPanelProps {
   config: TimelineAlignConfig;
   onChange: (next: TimelineAlignConfig) => void;
   disabled?: boolean;
+  defaultExpanded?: boolean;
 }
 
 function makeSegmentId(): string {
@@ -43,6 +44,7 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
   config,
   onChange,
   disabled = false,
+  defaultExpanded,
 }) => {
   const diag = useMemo(
     () =>
@@ -54,18 +56,23 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
   );
 
   const shouldAutoExpand =
-    diag.status === 'diff' || diag.status === 'version_mismatch';
+    defaultExpanded !== undefined
+      ? defaultExpanded
+      : diag.status === 'diff' || diag.status === 'version_mismatch';
   const [expanded, setExpanded] = useState<boolean>(shouldAutoExpand);
 
   // Auto-expand when diagnosis transitions to diff or version_mismatch
   useEffect(() => {
+    if (defaultExpanded !== undefined) return;
     if (diag.status === 'diff' || diag.status === 'version_mismatch') {
       setExpanded(true);
     }
-  }, [diag.status]);
+  }, [diag.status, defaultExpanded]);
 
-  // Draft input state for IPTV duration and segment timepoints
+  // Draft input state for IPTV duration, feature-start Δt calculator, and segment timepoints
   const [iptvDraft, setIptvDraft] = useState<string | null>(null);
+  const [iptvStartDraft, setIptvStartDraft] = useState<string>('');
+  const [netStartDraft, setNetStartDraft] = useState<string>('');
   const [segDrafts, setSegDrafts] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -126,6 +133,20 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
       ...config,
       enabled: true,
       headOffsetSec: diag.deltaSec,
+      tailTrimToIptv: true,
+    });
+  };
+
+  const handleApplyFeatureStartDelta = () => {
+    const iptvStart = parseTimepointSeconds(iptvStartDraft);
+    const netStart = parseTimepointSeconds(netStartDraft);
+    if (iptvStart === null || netStart === null) return;
+    const delta = Math.round(iptvStart - netStart);
+    onChange({
+      ...config,
+      enabled: true,
+      headOffsetSec: delta,
+      tailTrimToIptv: true,
     });
   };
 
@@ -141,6 +162,45 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
       ...config,
       enabled: true,
       segments: [...config.segments, seg],
+    });
+  };
+
+  // Split-episode 1-click presets (e.g. online episode 04:19 split into two 02:15 IPTV episodes)
+  const canSplitEpisode =
+    typeof netDurationSec === 'number' &&
+    typeof config.iptvDurationSec === 'number' &&
+    netDurationSec > config.iptvDurationSec + 10;
+
+  const handleKeepFirstHalf = () => {
+    if (!config.iptvDurationSec) return;
+    setSegDrafts({});
+    onChange({
+      ...config,
+      enabled: true,
+      headOffsetSec: 0,
+      tailTrimToIptv: true,
+      segments: [],
+    });
+  };
+
+  const handleKeepSecondHalf = () => {
+    if (!netDurationSec || !config.iptvDurationSec) return;
+    const cutEnd = Math.max(1, Math.round(netDurationSec - config.iptvDurationSec));
+    setSegDrafts({});
+    onChange({
+      ...config,
+      enabled: true,
+      headOffsetSec: 0,
+      tailTrimToIptv: true,
+      segments: [
+        {
+          id: makeSegmentId(),
+          type: 'cut',
+          startSec: 0,
+          endSec: cutEnd,
+          note: `合集拆集：删去前半段（00:00→${formatDurationClock(cutEnd)}），保留后半段`,
+        },
+      ],
     });
   };
 
@@ -287,7 +347,7 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
             <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-300 flex items-start gap-2 text-[11px] leading-relaxed">
               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
               <span>
-                IPTV 基准片长与网播片长相差超过 5 分钟（{formatDeltaSec(diag.deltaSec)}），疑似不同剪辑版/特别版或分集错配。请先核对片源版本，确认无误后再配置删减区间或偏移。
+                {diag.hint} 若确认属于网播合集拆分成上/下两集，可直接点击下方「取前半段」或「取后半段（删前半段）」并微调切分时间点。
               </span>
             </div>
           )}
@@ -371,8 +431,39 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
                   className="w-full h-7 px-2 font-mono text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 disabled:opacity-60"
                 />
                 <span className="text-[10px] text-slate-400 whitespace-nowrap">
-                  +后移 / -前移
+                  +延后 / -提前
                 </span>
+              </div>
+              <div className="pt-1 border-t border-slate-100 dark:border-slate-800/80 flex items-center gap-1 flex-wrap">
+                <input
+                  type="text"
+                  disabled={disabled}
+                  value={iptvStartDraft}
+                  onChange={(e) => setIptvStartDraft(e.target.value)}
+                  placeholder="IPTV正片起点 01:35"
+                  className="w-[108px] h-6 px-1.5 font-mono text-[10px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                />
+                <span className="text-[10px] text-slate-400">-</span>
+                <input
+                  type="text"
+                  disabled={disabled}
+                  value={netStartDraft}
+                  onChange={(e) => setNetStartDraft(e.target.value)}
+                  placeholder="弹幕源起点 01:20"
+                  className="w-[102px] h-6 px-1.5 font-mono text-[10px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    disabled ||
+                    parseTimepointSeconds(iptvStartDraft) === null ||
+                    parseTimepointSeconds(netStartDraft) === null
+                  }
+                  onClick={handleApplyFeatureStartDelta}
+                  className="h-6 px-1.5 text-[10px] font-medium text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 disabled:opacity-40 rounded cursor-pointer whitespace-nowrap"
+                >
+                  算 Δt
+                </button>
               </div>
             </div>
 
@@ -408,7 +499,30 @@ export const TimelineAlignPanel: React.FC<TimelineAlignPanelProps> = ({
                 <Scissors className="w-3.5 h-3.5 text-slate-500" />
                 <span>中段删减 / 插入区间（按原网播时间轴填写，支持 MM:SS 或秒）</span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {canSplitEpisode && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={handleKeepFirstHalf}
+                      title="片头 0 偏移，保留 00:00 至 IPTV 片长，裁掉后半段"
+                      className="h-6 px-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 rounded inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      取前半段（裁后半段）
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={handleKeepSecondHalf}
+                      title="删去前半段（00:00→差值时间），将后半段前移对齐到 00:00 起点"
+                      className="h-6 px-2 text-[11px] font-medium text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-950/70 rounded inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Scissors className="w-3 h-3" />
+                      取后半段（删前半段）
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   disabled={disabled}

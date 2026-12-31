@@ -164,6 +164,10 @@ export interface AppSettings {
   batchCleanParallel: boolean;
   batchCleanConcurrency: number;
   theme: 'light' | 'dark';
+  /** Custom sidebar navigation item ordering */
+  navOrder?: ActiveTab[];
+  /** Sidebar navigation items hidden by user */
+  hiddenNavIds?: ActiveTab[];
   assConfig: AssExportConfig;
   iptvConfig: IptvExportConfig;
   aiConfig: AiModelConfig;
@@ -683,6 +687,9 @@ export interface CleaningRunReport {
   usage: CleaningUsageStats;
   outputItems: ParsedDanmuItem[];
   outputIptvJson: string;
+  /** Optional pre-cleaning timeline alignment config & summary actually applied during this run */
+  alignConfig?: TimelineAlignConfig;
+  alignSummary?: TimelineAlignSummary;
 }
 
 export interface CleaningHistoryRecord {
@@ -717,6 +724,7 @@ export type ActiveTab =
   | 'search'
   | 'batch'
   | 'match'
+  | 'videodiff'
   | 'direct'
   | 'inspector'
   | 'cleaner'

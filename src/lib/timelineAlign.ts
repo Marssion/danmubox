@@ -123,6 +123,7 @@ export interface DurationDiagnosis {
   status: DurationMatchStatus;
   deltaSec?: number;
   absDeltaSec?: number;
+  diffRatio?: number;
   label: string;
   hint: string;
 }
@@ -132,20 +133,23 @@ export interface DurationDiagnosis {
  * ΔT = iptvDurationSec - netDurationSec
  * - Missing either side -> 'unknown'
  * - |ΔT| <= toleranceSec (default 5s) -> 'ok'
- * - toleranceSec < |ΔT| <= severeDiffSec (default 300s) -> 'diff'
- * - |ΔT| > severeDiffSec -> 'version_mismatch'
+ * - |ΔT| > severeDiffSec (default 300s) OR relative diff >= 18% (when |ΔT| > 15s) -> 'version_mismatch'
+ *   (catches short videos like 02:15 vs 03:48 where -93s is a 41% mismatch!)
+ * - Otherwise -> 'diff'
  */
 export function diagnoseDurationMismatch(params: {
   netDurationSec?: number | null;
   iptvDurationSec?: number | null;
   toleranceSec?: number;
   severeDiffSec?: number;
+  severeRatio?: number;
 }): DurationDiagnosis {
   const {
     netDurationSec,
     iptvDurationSec,
     toleranceSec = 5,
     severeDiffSec = 300,
+    severeRatio = 0.18,
   } = params;
 
   const hasNet =
@@ -165,36 +169,216 @@ export function diagnoseDurationMismatch(params: {
 
   const deltaSec = Math.round(iptvDurationSec - netDurationSec);
   const absDeltaSec = Math.abs(deltaSec);
+  const maxDur = Math.max(iptvDurationSec, netDurationSec);
+  const diffRatio = maxDur > 0 ? absDeltaSec / maxDur : 0;
+  const pct = Math.round(diffRatio * 100);
 
   if (absDeltaSec <= toleranceSec) {
     return {
       status: 'ok',
       deltaSec,
       absDeltaSec,
-      label: '时长一致',
-      hint: `IPTV 与网播片长差 ${formatDeltaSec(deltaSec)}（≤ ${toleranceSec}s 容差），可直接清洗`,
+      diffRatio,
+      label: '基本一致（差≤5秒）',
+      hint: `时间轴对得上（ΔT=${formatDeltaSec(deltaSec)}，≤ ${toleranceSec}s），可直接进入清洗`,
     };
   }
 
-  if (absDeltaSec <= severeDiffSec) {
+  const isSevereByRatio = absDeltaSec > 15 && diffRatio >= severeRatio;
+  if (absDeltaSec > severeDiffSec || isSevereByRatio) {
     return {
-      status: 'diff',
+      status: 'version_mismatch',
       deltaSec,
       absDeltaSec,
-      label: `需校时 ${formatDeltaSec(deltaSec)}`,
-      hint:
-        deltaSec > 0
-          ? `IPTV 比网播长 ${absDeltaSec}s，可能含更长片头/贴片或中段插入，建议校时对齐`
-          : `IPTV 比网播短 ${absDeltaSec}s，可能删减了片头/片尾或中段画面，建议校时对齐`,
+      diffRatio,
+      label: `集数/版本不符 ${formatDeltaSec(deltaSec)}${isSevereByRatio ? ` (差${pct}%)` : ''}`,
+      hint: isSevereByRatio
+        ? `时长相差 ${absDeltaSec}s（占片长 ${pct}%，远超短片/常规误差阈值）：极可能配错了季数、集数或版本，建议先换其他平台源或查证季数；仍不行则退回媒资运营核实`
+        : `时长相差 ${absDeltaSec}s（超过 ${severeDiffSec}s）：集数或版本对不上，建议先换其他平台源；仍不行则退回媒资运营核实`,
     };
   }
 
   return {
-    status: 'version_mismatch',
+    status: 'diff',
     deltaSec,
     absDeltaSec,
-    label: `版本不符 ${formatDeltaSec(deltaSec)}`,
-    hint: `时长相差 ${absDeltaSec}s（超过 ${severeDiffSec}s），疑似剧场版/未删减版/重剪版或错集，建议核查版本或反馈媒资运营`,
+    diffRatio,
+    label: `需校时 ${formatDeltaSec(deltaSec)}`,
+    hint:
+      deltaSec > 0
+        ? `本地视频比弹幕源长 ${absDeltaSec}s：可能是片头/尾广告龙标或中段插播，建议校时对齐后清洗`
+        : `本地视频比弹幕源短 ${absDeltaSec}s：可能是删减了片头/尾或中段画面，建议校时对齐后清洗`,
+  };
+}
+
+export interface OffsetPatternAnalysis {
+  pattern: 'tail_only' | 'head_offset' | 'uncertain';
+  confidence: number; // 0..1
+  title: string;
+  reason: string;
+  recommendedHeadOffsetSec: number;
+  recommendedTailTrim: boolean;
+  tailKeywordHits: number;
+  headKeywordHits: number;
+  tailDensityRatio: number;
+  evidenceSamples: string[];
+}
+
+const TAIL_OUTRO_KEYWORD_RE =
+  /片尾|片尾曲|下集|预告|明天见|完结|撒花|结束|拜拜|再见|片花|彩蛋|花絮|制作人员|演员表|ed\b|ending|下期/i;
+const HEAD_INTRO_KEYWORD_RE =
+  /片头|跳过片头|片头曲|龙标|前情|回顾|广告|正片开始|空降|op\b|opening|会员|片头好长/i;
+
+/**
+ * Analyze danmu keyword & density distribution to infer whether a negative ΔT
+ * (IPTV shorter than online version, e.g. -57s) is most likely just a trimmed outro/preview
+ * (so headOffsetSec=0 + tailTrimToIptv=true is safe!) vs an opening/head offset difference.
+ */
+export function analyzeOffsetPattern(params: {
+  items: ParsedDanmuItem[];
+  iptvDurationSec?: number;
+  netDurationSec?: number;
+}): OffsetPatternAnalysis | null {
+  const { items, iptvDurationSec, netDurationSec } = params;
+  if (
+    !items ||
+    items.length < 15 ||
+    !iptvDurationSec ||
+    !netDurationSec ||
+    iptvDurationSec <= 0 ||
+    netDurationSec <= 0
+  ) {
+    return null;
+  }
+
+  const deltaSec = Math.round(iptvDurationSec - netDurationSec);
+  const absDelta = Math.abs(deltaSec);
+  if (absDelta <= 5) return null;
+
+  // Main body density baseline: [15%, 80%] of netDurationSec
+  const bodyStart = netDurationSec * 0.15;
+  const bodyEnd = netDurationSec * 0.8;
+  const bodySpan = Math.max(30, bodyEnd - bodyStart);
+  let bodyCount = 0;
+
+  // Tail excess region (when IPTV is shorter): [iptvDurationSec - 20, netDurationSec]
+  const tailWindowStart = Math.max(0, Math.min(iptvDurationSec, netDurationSec) - 20);
+  const tailWindowEnd = netDurationSec;
+  const tailSpan = Math.max(15, tailWindowEnd - tailWindowStart);
+  let tailCount = 0;
+  let tailKeywordHits = 0;
+  const tailSamples: string[] = [];
+
+  // Head region: [0, min(180, absDelta + 45)]
+  const headWindowEnd = Math.min(180, absDelta + 45);
+  let headCount = 0;
+  let headKeywordHits = 0;
+  const headSamples: string[] = [];
+
+  for (const item of items) {
+    const t = item.time;
+    const text = item.text || '';
+    if (t >= bodyStart && t <= bodyEnd) {
+      bodyCount += 1;
+    }
+    if (t >= tailWindowStart && t <= tailWindowEnd) {
+      tailCount += 1;
+      if (TAIL_OUTRO_KEYWORD_RE.test(text)) {
+        tailKeywordHits += 1;
+        if (tailSamples.length < 3) {
+          tailSamples.push(`[${formatDurationClock(t)}] ${text.slice(0, 26)}`);
+        }
+      }
+    }
+    if (t >= 0 && t <= headWindowEnd) {
+      headCount += 1;
+      if (HEAD_INTRO_KEYWORD_RE.test(text)) {
+        headKeywordHits += 1;
+        if (headSamples.length < 3) {
+          headSamples.push(`[${formatDurationClock(t)}] ${text.slice(0, 26)}`);
+        }
+      }
+    }
+  }
+
+  const bodyRate = bodyCount / bodySpan;
+  const tailRate = tailCount / tailSpan;
+  const tailDensityRatio = bodyRate > 0 ? tailRate / bodyRate : 1;
+
+  // Case 1: IPTV is shorter than online source (ΔT < -5s), e.g., -57s on 45-min drama
+  if (deltaSec < -5) {
+    const tailSignals =
+      (tailKeywordHits >= 2 ? 0.45 : tailKeywordHits === 1 ? 0.2 : 0) +
+      (tailDensityRatio <= 0.45 ? 0.35 : tailDensityRatio <= 0.7 ? 0.2 : 0) +
+      (absDelta >= 15 && absDelta <= 180 ? 0.15 : 0) -
+      (headKeywordHits >= 4 && headCount > 20 ? 0.25 : 0);
+
+    if (tailSignals >= 0.45) {
+      const conf = Math.min(0.95, Math.max(0.55, Number(tailSignals.toFixed(2))));
+      const reasonParts: string[] = [];
+      if (tailKeywordHits > 0) {
+        reasonParts.push(`末尾多余 ${absDelta}s 区间命中 ${tailKeywordHits} 条片尾/预告弹幕`);
+      }
+      if (tailDensityRatio <= 0.7) {
+        reasonParts.push(`末尾弹幕密度仅为正片的 ${Math.round(tailDensityRatio * 100)}%`);
+      }
+      return {
+        pattern: 'tail_only',
+        confidence: conf,
+        title: '疑似仅片尾预告/花絮差异',
+        reason: `${reasonParts.join('，')}。大概率正片起点一致、仅网播版末尾多出片尾/预告，建议「片头 0 偏移 + 直接裁掉多余片尾」。`,
+        recommendedHeadOffsetSec: 0,
+        recommendedTailTrim: true,
+        tailKeywordHits,
+        headKeywordHits,
+        tailDensityRatio,
+        evidenceSamples: tailSamples,
+      };
+    }
+
+    if (headKeywordHits >= 3) {
+      return {
+        pattern: 'head_offset',
+        confidence: 0.68,
+        title: '疑似片头广告/片头曲时长差异',
+        reason: `前 ${Math.round(headWindowEnd)}s 命中 ${headKeywordHits} 条片头/跳过/广告相关弹幕，建议用「画面一键对点」确认正片第一句偏移量。`,
+        recommendedHeadOffsetSec: deltaSec,
+        recommendedTailTrim: true,
+        tailKeywordHits,
+        headKeywordHits,
+        tailDensityRatio,
+        evidenceSamples: headSamples,
+      };
+    }
+  }
+
+  // Case 2: IPTV is longer than online source (ΔT > 5s)
+  if (deltaSec > 5 && headKeywordHits >= 2) {
+    return {
+      pattern: 'head_offset',
+      confidence: 0.65,
+      title: '疑似本地视频片头多出龙标/贴片广告',
+      reason: `本地视频多出 ${absDelta}s，且前段存在片头讨论弹幕，建议用「画面一键对点」测定正片起点后整集延后。`,
+      recommendedHeadOffsetSec: deltaSec,
+      recommendedTailTrim: true,
+      tailKeywordHits,
+      headKeywordHits,
+      tailDensityRatio,
+      evidenceSamples: headSamples,
+    };
+  }
+
+  return {
+    pattern: 'uncertain',
+    confidence: 0.4,
+    title: '建议通过画面对点或字幕自动锚定确认差异位置',
+    reason: `本地与弹幕源相差 ${formatDeltaSec(deltaSec)}，单靠片头/片尾特征无法完全确定差异在片头、中段还是片尾，建议使用「画面对点 / 自动对齐」。`,
+    recommendedHeadOffsetSec: 0,
+    recommendedTailTrim: true,
+    tailKeywordHits,
+    headKeywordHits,
+    tailDensityRatio,
+    evidenceSamples: tailSamples.length > 0 ? tailSamples : headSamples,
   };
 }
 
